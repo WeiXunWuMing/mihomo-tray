@@ -1,0 +1,121 @@
+# 当前验收记录
+
+日期：2026-12-18
+
+本记录区分**已通过的源码与构建检查**和**尚未执行的真实 GUI 运行验收**。源码通过测试不代表当前发布构建已经完成运行验收；旧版运行结果也不能替代新版验收。
+
+## 本机代理检测与 AI 分流（2026-12-18 晚）
+
+- 独立目录 `E:\codex-workspaces\mihomo-tray\target-ai\release`，本次图形版构建命令为 `cargo build --locked --release --features gui --bin mihomo-dock`。命令行工具沿用上次构建。
+- `mihomo-dock.exe` 共 6,623,744 字节，SHA-256 为 `387796dd2c57361fe33be6e1e36bc9fb6ef6851be28958106b56f7b3c20f7a87`。已核对独立文件 `E:\codex-workspaces\mihomo-tray\Mihomo-Dock.exe` 哈希一致，PE 子系统为 Windows GUI，命令行工具保留 Windows CUI。
+- `mihomo-tray.exe` 共 1,593,856 字节，SHA-256 为 `6305b1979db5203b537e108a61eaa9d46e4d4b98cb09ec62c1190d3a6114b511`。
+- 格式、两种构建的全目标检查和严格 Clippy 通过。开启 GUI 通过 241 项测试，关闭 GUI 通过 143 项，两个集合包含相同的基础测试。
+- 新增代理用户名与密码成对校验。四种协议组合均在模拟代理上分别验证带认证和免认证握手，覆盖本机端口与控制器归属判断。
+- 在回环模拟代理上验证 HTTP 和 SOCKS5 首跳、二跳的四种组合，验证双向数据、下载例外、未识别域名、认证失败和首跳缺失。另覆盖双卡表单输入隔离、两种首次保存顺序、已有选择保留、加密读写及损坏检测。
+- 使用示例数据离屏检查初次使用、单线路、双线路和深色编辑状态。未操作用户桌面，未用真实账号测试出口、真实 VPN 规则、Edge 运行或常驻内存。
+
+以下各节保留此前诊断版的记录。
+
+## 1. 之前的路由诊断批次与构建
+
+- 规范源码：`E:\Github项目\mihomo-tray`
+- 记录时 Git HEAD：`093b8b88dedbc9815b8943758f4493c590cbf32f`
+- 构建状态：发布构建成功；此节记录首次提交前的本机检查
+- 构建目标目录：`E:\codex-workspaces\mihomo-tray\target-verify`
+- 构建命令：
+
+```powershell
+$env:CARGO_TARGET_DIR = "E:\codex-workspaces\mihomo-tray\target-verify"
+$env:APPDATA = "E:\codex-workspaces\mihomo-tray\test-appdata"
+cd E:\Github项目\mihomo-tray
+cargo build --locked --release --features gui --bins
+```
+
+| 产物 | 大小 | 修改时间（UTC+8） | SHA-256 |
+|---|---:|---|---|
+| `target-verify\release\mihomo-dock.exe` | 6,389,248 字节 | 2026-12-18 19:28:15 | `674ccf9c1bd386373db8f96ba9b71ea7c840df65d53f2dda182e57bcd429caa6` |
+| `target-verify\release\mihomo-tray.exe` | 1,583,616 字节 | 2026-12-18 19:27:50 | `b53a36f03792e905202c3a7a3f4c6c2ff2537f15cac25f9ed7bae6d4a0a385c3` |
+
+这两个产物仅完成构建、大小核对和 SHA-256 记录；CLI 已对表中 `mihomo-tray.exe` 完成无界面冒烟，**GUI 尚未启动**。无界面 CLI 冒烟结果单独记录，不能替代 GUI 验收。旧目录 `E:\codex-workspaces\mihomo-tray\target\release` 中的二进制不属于本批次。
+
+## 2. 已通过的静态与自动化检查
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo check --locked --all-targets` | 通过 |
+| `cargo check --locked --features gui --all-targets` | 通过 |
+| `cargo clippy --locked --all-targets -- -D warnings` | 通过 |
+| `cargo clippy --locked --features gui --all-targets -- -D warnings` | 通过 |
+| `cargo test --locked --features gui --all-targets` | 通过：231 个库测试，0 失败，0 忽略；两个二进制目标均无测试 |
+| `cargo test --locked --all-targets` | 通过：143 个库测试，0 失败，0 忽略 |
+| `cargo build --locked --release --features gui --bins` | 通过 |
+| GitHub Actions 工作流 YAML | 通过离线 `serde_yaml` 解析；当时尚未在 GitHub 运行 |
+| `git diff --check` | 通过 |
+
+补充：以上检查已使用 `--locked` 在隔离的 scratch `APPDATA` 下最终复跑；发布构建后重新记录了上表大小、修改时间与 SHA-256，并对新的 `mihomo-tray.exe` 复跑了无界面 CLI 冒烟。最终工作流只安装 GNU Rust、rustfmt、Clippy 和缺失的 MinGW-w64，并覆盖 GUI / 非 GUI 的全目标检查、严格 Clippy、测试和发布构建，不包含额外运行测试或系统状态操作。`.github/workflows/windows-checks.yml` 已纳入当前工作树并完成最终 YAML 复解析；线上验证结果请查看对应提交的 GitHub Actions 记录。本机未安装 actionlint，工作流仅完成 YAML 解析与逐项静态核对。
+
+本批次库测试覆盖的主要确定性行为：
+
+- LocalDefault 通过完整有效规则集的最终 `MATCH` 解析；最终上游必须已加载、启用且非特殊，递归组必须至少包含一个可用成员，运行时模式、规则与地址族关联也必须可确认。
+- LocalDefault 的代理监听器与已认证控制器监听器必须证明属于同一个非零 PID；任一对应端点存在多个不同 PID、缺少证据或地址族不匹配时均拒绝建立关联。
+- ISP / 住宅名称仅作提示；递归检查已加载、启用、非特殊出站及可用组成员，并限制循环与递归深度。
+- 等价 IPv6 拼写在按端口匹配前规范化；通配监听只匹配同地址族的具体地址，控制器排除同时核对地址与地址族，不再仅凭端口移除候选。
+- 顶层与命名监听器的声明协议贯穿发现、复制、托盘和 CLI；观察到的 TCP 监听本身不证明 HTTP，未知或冲突协议会阻止复制而不是静默按 HTTP 输出。
+- `allow-lan`、`bind-address`、通配监听地址与 `localhost` 的地址族匹配和本地探测归一化。
+- VPN 强制限制提示不会被普通警告挤出，路由展示保留 IPv4 前缀。
+- `/traffic` 首个 NDJSON 对象提供汇总计数；缺失字段保持未知，不等待无限数据流结束。
+- 默认轮询不请求 `/connections`；明确同意后才采集连接明细、活跃连接数和核心内存。
+- 启用 AccessKit 的无界面 egui 回归通过合成点击撤销敏感授权，验证同一绘制帧及无障碍树同时隐藏已保留的敏感行和连接汇总，后续帧保持干净；生产区域仍默认折叠。
+- 在 `/connections` 请求开始前撤销同意会跳过请求；请求在途时撤销会丢弃响应。已发出请求无法撤回，但响应不会发布或显示。
+- worker 发布更新前及应用接收快照时均有隐私兜底；撤销后清除已保留明细，流量汇总保留。
+- 规则预览保持纯计算和未应用边界；导出使用新建文件，不覆盖已有文件。
+
+## 3. 无界面发布冒烟（已通过）
+
+子智能体在 `E:\codex-workspaces\mihomo-tray\headless-current\` 中搭建仅绑定 `127.0.0.1` 的 scratch mock，未访问真实控制器。完整证据见 `headless-current\headless-report.md`。
+
+| 检查 | 结果 |
+|---|---|
+| 发布 CLI `--help` | 通过；退出码 0，stderr 为空 |
+| `api /traffic` | 通过；仅首个 NDJSON 对象，服务端保持响应打开时约 30.66 ms 返回 |
+| `nodes` | 通过；退出码 0，输出与假代理组一致 |
+| `snapshot` | 通过；退出码 0，输出与假快照一致；该命令按设计直接请求 `/connections` |
+
+mock 使用动态端口 `53333`，只接收来自 `127.0.0.1` 的请求；没有访问外网、`D:\mihomo` 或真实 Mihomo 控制器，也没有启动 `mihomo-dock.exe`。测试后 mock PID `37892` 已退出，端口复测为无监听，无后台进程遗留。
+
+## 4. 尚未完成的 GUI 运行验收
+
+以下项目必须在隔离的 scratch `APPDATA` 和本地 mock 控制器环境中，由用户手动操作或获得新的桌面自动化授权后执行：
+
+- [ ] 从托盘进入路由页，验证概览、上游、规则、预览、当前规则、监听器、采样连接和 VPN 区域的顺序。
+- [ ] 创建、删除和排序预设 / 自定义域名草稿，选择目标并启用规则，检查纯 YAML 预览。
+- [ ] 确认没有应用、重载、节点切换或关闭连接控件。
+- [ ] 验证复制与新建文件导出；已有文件不得被覆盖。
+- [ ] 保存草稿后确认只写入 scratch 设置文件的 `overlay` 字段。
+- [ ] 验证未加载、禁用或无法解析的 ISP / 住宅上游不可选，目标名称不构成出口保证。
+- [ ] 验证默认只请求 `/traffic`，不请求 `/connections`，活跃连接数和核心内存显示未知。
+- [ ] 明确同意后验证 `/connections` 采集和最多 20 条样本；撤销当帧同时隐藏敏感样本与连接汇总，后续轮询停止请求并清除已保留明细。
+- [ ] 验证仅当所选代理与已认证控制器监听器可证明属于同一个非零 PID 时才关联 LocalDefault；缺失证据或多 PID 歧义时拒绝关联。
+- [ ] 验证声明协议显示与复制一致；协议未知或冲突时拒绝复制，不静默生成 HTTP 地址。
+- [ ] 点击“检查 VPN / 分流”后验证后台查询、IPv4 路由前缀及覆盖限制提示。
+- [ ] 验证 `720 × 720` 路由页滚动、键盘可达性、浅色 / 深色和高对比度显示。
+- [ ] 测量当前发布构建隐藏后的工作集、私有工作集与 Private Bytes，确认是否达到 < 60 MiB 工作集目标。
+
+当前发布构建的 GUI 未启动，因此上述项目全部保持待验收；本批次也没有执行实时 VPN 查询。内存调研确认现有隐藏路径不会可靠回收 eframe / glow 渲染模块，空窗口基线也已超过 60 MiB；独立 renderer-helper 只有 scratch 原型源码，尚未构建或测量，不能作为已达标结论。
+
+## 5. 历史运行验收的适用范围
+
+`E:\codex-workspaces\mihomo-tray\acceptance-current\acceptance-report.md` 记录的是旧版构建：
+
+- 大小 6,092,800 字节；
+- SHA-256 `8902C0E5EC4676A28B4493F2BA28758B67F77F1037BB497FDF661CF467258AEE`；
+- 当时 122 个库测试通过；
+- 原生托盘、面板、设置、主题、后台刷新、单实例唤醒和退出等运行验收通过；
+- 隐藏工作集 82.832–87.355 MiB，未达到 < 60 MiB 目标。
+
+该结果早于路由 / VPN 正确性修复和连接隐私重构，不能作为当前发布构建的运行或内存验收结论。
+
+## 6. 安全与未操作项
+
+本批次的源码与构建检查没有启动 `mihomo-dock.exe`、操作桌面或执行实时 VPN 查询；没有修改 `D:\mihomo`、系统代理、TUN、自动启动注册表或 Mihomo 核心状态；没有写入真实 `%APPDATA%\MihomoDock`。已在本机核对原配置和相关服务状态，未将系统快照和配置文件指纹纳入仓库。

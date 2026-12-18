@@ -1,5 +1,6 @@
 //! Native Windows tray application and compact status panel.
 
+mod ai;
 mod app;
 mod chart;
 mod design;

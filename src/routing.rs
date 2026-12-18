@@ -6,15 +6,18 @@
 //! entries actually loaded by the running core.
 
 use crate::config::MihomoConfig;
-use crate::endpoint::{parse_proxy_server, Endpoint};
+use crate::endpoint::{listen_address_matches, parse_proxy_server, Endpoint};
+use crate::listeners::Listener;
 use crate::system_proxy::SystemProxy;
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const VISIBILITY_LIMIT: &str = "只能读取本地 Mihomo 配置、Windows 系统代理绕过项和控制器返回的规则/连接；看不到其他 VPN 的内部路由，也看不到未进入 Mihomo 的直连流量。";
 pub const NAME_HINT_NOTICE: &str = "Mihomo 没有 ISP/住宅代理标记。当前仅按名称提示候选；是否确实为 ISP 或住宅出口仍须由你确认，未执行测速或外部 IP 查询。";
 const MAX_RULES: usize = 100;
 pub(crate) const MAX_CONNECTIONS: usize = 20;
+const MAX_UPSTREAM_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -87,6 +90,10 @@ pub struct UpstreamDefinition {
     pub disabled: bool,
     pub selected: Option<String>,
     pub member_count: usize,
+    /// Loaded member names from `/proxies`, when available. This intentionally
+    /// contains no remote endpoints, provider URLs, or other sensitive metadata.
+    #[serde(skip)]
+    pub members: Vec<String>,
     pub dialer_proxy: Option<String>,
 }
 
@@ -199,9 +206,11 @@ pub struct UnavailableUpstream {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConfigRoutingSnapshot {
     pub mode: String,
-    /// Local proxy/listener ports declared by this configuration. They link an
-    /// observed loopback endpoint to the controller without guessing by name.
-    pub proxy_ports: Vec<u16>,
+    /// Local proxy/listener endpoints declared by this configuration. They link
+    /// an observed endpoint to the controller without guessing by name. Wildcard
+    /// addresses are retained; non-local endpoints never become probe targets.
+    #[serde(skip)]
+    pub listen_endpoints: Vec<Endpoint>,
     pub proxies: Vec<UpstreamDefinition>,
     pub groups: Vec<UpstreamDefinition>,
     pub proxy_providers: Vec<UpstreamDefinition>,
@@ -421,7 +430,7 @@ impl RuleSummary {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConnectionSummary {
-    pub total: usize,
+    pub total: Option<u64>,
     pub proxy: usize,
     pub direct: usize,
     pub reject: usize,
@@ -436,6 +445,44 @@ pub struct RuntimeRoutingSnapshot {
     pub active_connections: Option<u64>,
     pub proxies_available: bool,
     pub mode: String,
+}
+
+/// Listener ownership evidence for the controller that supplied the runtime
+/// snapshot. A reachable endpoint and a matching YAML declaration are not proof
+/// that the selected proxy belongs to that controller's process.
+#[derive(Debug, Clone, Copy)]
+pub struct ControllerProcessLink<'a> {
+    pub listeners: &'a [Listener],
+    pub controller_endpoint: &'a Endpoint,
+}
+
+impl ControllerProcessLink<'_> {
+    /// Prove that exactly one nonzero process owns both the selected proxy
+    /// listener and the authenticated controller listener. Multiple distinct
+    /// PIDs on either side are ambiguous and deliberately fail closed.
+    pub fn selected_proxy_shares_controller_process(&self, selected_proxy: &Endpoint) -> bool {
+        fn listener_pids(listeners: &[Listener], endpoint: &Endpoint) -> BTreeSet<u32> {
+            listeners
+                .iter()
+                .filter(|listener| {
+                    listener.port == endpoint.port
+                        && listen_address_matches(&listener.address, endpoint)
+                })
+                .map(|listener| listener.pid)
+                .collect()
+        }
+
+        let proxy_pids = listener_pids(self.listeners, selected_proxy);
+        let controller_pids = listener_pids(self.listeners, self.controller_endpoint);
+        match (proxy_pids.len(), controller_pids.len()) {
+            (1, 1) => {
+                let proxy_pid = proxy_pids.first().copied().unwrap_or(0);
+                let controller_pid = controller_pids.first().copied().unwrap_or(0);
+                proxy_pid != 0 && proxy_pid == controller_pid
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -470,6 +517,7 @@ impl RoutingInventory {
         selected_proxy: Option<&Endpoint>,
         system_proxy: &SystemProxy,
         runtime: Option<&RuntimeRoutingSnapshot>,
+        process_link: Option<ControllerProcessLink<'_>>,
     ) -> Self {
         let mut definitions = config
             .map(|config| config.proxies.clone())
@@ -509,15 +557,19 @@ impl RoutingInventory {
             ),
         };
         let truncated = total_rules > rules.len();
-        let (upstreams, unavailable_upstreams, unresolved_local_default) =
-            select_upstreams(selected_proxy, system_proxy, runtime, config, &definitions);
+        let (upstreams, unavailable_upstreams, unresolved_local_default) = select_upstreams(
+            selected_proxy,
+            system_proxy,
+            runtime,
+            config,
+            &definitions,
+            process_link,
+        );
         let connections: Vec<_> = runtime
             .map(|runtime| runtime.connections.clone())
             .unwrap_or_default();
         let mut connection_summary = ConnectionSummary {
-            total: runtime
-                .and_then(|runtime| runtime.active_connections)
-                .map_or(connections.len(), |count| count as usize),
+            total: runtime.and_then(|runtime| runtime.active_connections),
             ..ConnectionSummary::default()
         };
         for connection in &connections {
@@ -576,6 +628,7 @@ fn merge_definitions(definitions: &mut Vec<UpstreamDefinition>, runtime: &[Upstr
             existing.disabled = latest.disabled;
             existing.selected = latest.selected.clone();
             existing.member_count = latest.member_count;
+            existing.members = latest.members.clone();
             existing.dialer_proxy = latest.dialer_proxy.clone();
             if latest.endpoint.is_some() {
                 existing.endpoint = latest.endpoint.clone();
@@ -586,17 +639,86 @@ fn merge_definitions(definitions: &mut Vec<UpstreamDefinition>, runtime: &[Upstr
     }
 }
 
+fn contains_name_token(name: &str, token: &str) -> bool {
+    let normalized = name.to_lowercase();
+    normalized.match_indices(token).any(|(index, _)| {
+        normalized[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|character| !character.is_ascii_alphanumeric())
+            && normalized[index + token.len()..]
+                .chars()
+                .next()
+                .is_none_or(|character| !character.is_ascii_alphanumeric())
+    })
+}
+
 fn upstream_match(name: &str, kind: UpstreamKind) -> bool {
-    let normalized = name.to_ascii_lowercase().replace([' ', '-', '_'], "");
     match kind {
         UpstreamKind::LocalDefault => false,
-        UpstreamKind::Isp => normalized.contains("isp"),
+        UpstreamKind::Isp => contains_name_token(name, "isp"),
         UpstreamKind::Residential => {
-            normalized.contains("residential")
-                || normalized.contains("住宅")
-                || normalized.contains("家宽")
+            contains_name_token(name, "residential")
+                || name.contains("住宅")
+                || name.contains("家宽")
+                || name.contains("家庭宽带")
         }
     }
+}
+
+fn is_special_outbound(name: &str) -> bool {
+    ["DIRECT", "REJECT", "REJECT-DROP"]
+        .into_iter()
+        .any(|special| name.eq_ignore_ascii_case(special))
+}
+
+fn runtime_definition_index(
+    definitions: &[UpstreamDefinition],
+) -> BTreeMap<&str, &UpstreamDefinition> {
+    definitions
+        .iter()
+        .map(|definition| (definition.name.as_str(), definition))
+        .collect()
+}
+
+/// A group is usable only when at least one member resolves to a loaded,
+/// enabled non-special outbound. Nested groups are checked recursively, cycles
+/// are rejected, and cached health is deliberately not inferred.
+fn definition_is_usable<'a>(
+    definition: &'a UpstreamDefinition,
+    by_name: &BTreeMap<&'a str, &'a UpstreamDefinition>,
+    visiting: &mut BTreeSet<&'a str>,
+) -> bool {
+    definition_is_usable_at_depth(definition, by_name, visiting, 0)
+}
+
+fn definition_is_usable_at_depth<'a>(
+    definition: &'a UpstreamDefinition,
+    by_name: &BTreeMap<&'a str, &'a UpstreamDefinition>,
+    visiting: &mut BTreeSet<&'a str>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_UPSTREAM_DEPTH
+        || definition.disabled
+        || definition.name.trim().is_empty()
+        || is_special_outbound(&definition.name)
+    {
+        return false;
+    }
+    if !definition.is_group {
+        return true;
+    }
+    if !visiting.insert(definition.name.as_str()) {
+        return false;
+    }
+    let usable = definition.members.iter().any(|member| {
+        !is_special_outbound(member)
+            && by_name.get(member.as_str()).is_some_and(|loaded| {
+                definition_is_usable_at_depth(loaded, by_name, visiting, depth + 1)
+            })
+    });
+    visiting.remove(definition.name.as_str());
+    usable
 }
 
 fn select_upstreams(
@@ -605,6 +727,7 @@ fn select_upstreams(
     runtime: Option<&RuntimeRoutingSnapshot>,
     config: Option<&ConfigRoutingSnapshot>,
     definitions: &[UpstreamDefinition],
+    process_link: Option<ControllerProcessLink<'_>>,
 ) -> (
     Vec<UpstreamOption>,
     Vec<UnavailableUpstream>,
@@ -614,15 +737,17 @@ fn select_upstreams(
     let mut unavailable = Vec::new();
     let mut unresolved_local_default = None;
     if let Some(endpoint) = selected_proxy {
-        // A listening port alone is not an outbound. Require the loaded rule
-        // set and a configuration link between that port and this controller.
-        let linked = config.is_some_and(|config| {
-            config.proxy_ports.contains(&endpoint.port)
-                || config
-                    .listeners
-                    .iter()
-                    .any(|listener| listener.port == Some(endpoint.port))
-        });
+        // A listening port alone is not an outbound. Require same-process
+        // listener ownership, the loaded rule set and a configuration link
+        // between the selected proxy and this authenticated controller.
+        let same_process = process_link
+            .is_some_and(|link| link.selected_proxy_shares_controller_process(endpoint));
+        let linked = same_process
+            && config.is_some_and(|config| {
+                config.listen_endpoints.iter().any(|listen| {
+                    listen.port == endpoint.port && listen_address_matches(&listen.host, endpoint)
+                })
+            });
         let local_runtime = runtime.filter(|runtime| {
             linked
                 && runtime.proxies_available
@@ -636,19 +761,16 @@ fn select_upstreams(
             .and_then(|runtime| runtime.rules.default_outbound.clone())
             .map(|target| target.trim().to_owned())
             .filter(|target| !target.is_empty())
-            .filter(|target| {
-                !target.eq_ignore_ascii_case("DIRECT")
-                    && !target.eq_ignore_ascii_case("REJECT")
-                    && !target.eq_ignore_ascii_case("REJECT-DROP")
-            });
+            .filter(|target| !is_special_outbound(target));
         if let Some(target_name) = &target {
-            // The final MATCH must still name a loaded, enabled proxy or group.
-            // Selection and cached health are deliberately not inferred.
+            // The final MATCH must name a runtime-loaded, enabled outbound or a
+            // group with at least one usable loaded member. Use the runtime
+            // index so configuration-only entries can never satisfy this check.
             let loaded = local_runtime.is_some_and(|runtime| {
-                runtime
-                    .definitions
-                    .iter()
-                    .any(|definition| definition.name == *target_name && !definition.disabled)
+                let by_name = runtime_definition_index(&runtime.definitions);
+                by_name.get(target_name.as_str()).is_some_and(|definition| {
+                    definition_is_usable(definition, &by_name, &mut BTreeSet::new())
+                })
             });
             if !loaded {
                 target = None;
@@ -663,16 +785,16 @@ fn select_upstreams(
                 endpoint: Some(endpoint.clone()),
                 detail: if system_proxy.enabled && system_proxy.endpoint.as_ref() == Some(endpoint)
                 {
-                    "Windows 系统代理正在使用；已关联配置与运行中规则，只读发现".to_owned()
+                    "Windows 系统代理正在使用；已核实代理与控制器同进程，并关联配置与运行中规则，只读发现".to_owned()
                 } else {
-                    "已关联配置与运行中规则；只读发现，未修改".to_owned()
+                    "已核实代理与控制器同进程，并关联配置与运行中规则；只读发现，未修改".to_owned()
                 },
             });
         } else {
             unresolved_local_default = Some(UnavailableUpstream {
                 kind: UpstreamKind::LocalDefault,
                 name: "本机默认代理".to_owned(),
-                reason: "已发现本地代理端口，但无法确认其最终 MATCH 对应的 Mihomo 出站；当前不可选"
+                reason: "已发现本地代理端口，但无法核实其与控制器监听属于同一进程，或无法确认最终 MATCH 对应的 Mihomo 出站；当前不可选"
                     .to_owned(),
             });
         }
@@ -706,21 +828,21 @@ fn select_upstreams(
         }
 
         // A name hint earlier in sorted order may exist only in YAML. Keep
-        // looking until a runtime-loaded, enabled and populated candidate is
-        // found instead of letting that stale entry hide a usable later one.
+        // looking until a runtime-loaded, enabled candidate with a usable
+        // outbound path is found instead of letting that entry hide a later one.
+        let by_name = runtime_definition_index(&runtime.definitions);
         let mut selected = None;
-        let mut empty_group = None;
+        let mut unusable = None;
         for definition in candidates {
-            let loaded = runtime
-                .definitions
-                .iter()
-                .any(|loaded| loaded.name == definition.name && !loaded.disabled);
-            if loaded && (!definition.is_group || definition.member_count > 0) {
+            let loaded = by_name.get(definition.name.as_str()).copied();
+            if loaded
+                .is_some_and(|loaded| definition_is_usable(loaded, &by_name, &mut BTreeSet::new()))
+            {
                 selected = Some(definition);
                 break;
             }
-            if loaded && empty_group.is_none() {
-                empty_group = Some(definition);
+            if loaded.is_some() && unusable.is_none() {
+                unusable = Some(definition);
             }
         }
         if let Some(definition) = selected {
@@ -738,7 +860,7 @@ fn select_upstreams(
                     _ => "运行中控制器已加载；按名称识别，未测速".to_owned(),
                 },
             });
-        } else if let Some(definition) = empty_group {
+        } else if let Some(definition) = unusable {
             unavailable.push(UnavailableUpstream {
                 kind,
                 name: definition.name.clone(),
@@ -769,7 +891,7 @@ fn process_name(path: &str) -> String {
 pub fn config_snapshot(config: &MihomoConfig) -> ConfigRoutingSnapshot {
     let mut snapshot = ConfigRoutingSnapshot {
         mode: config.mode.clone().unwrap_or_default(),
-        proxy_ports: config.proxy_ports(),
+        listen_endpoints: config.proxy_endpoints(),
         ..ConfigRoutingSnapshot::default()
     };
     for entry in &config.routing.proxies {
@@ -793,6 +915,7 @@ pub fn config_snapshot(config: &MihomoConfig) -> ConfigRoutingSnapshot {
             disabled: proxy.disable.unwrap_or(false) || proxy.disabled.unwrap_or(false),
             selected: None,
             member_count: 0,
+            members: Vec::new(),
             dialer_proxy: proxy.dialer_proxy.clone(),
         });
     }
@@ -813,6 +936,13 @@ pub fn config_snapshot(config: &MihomoConfig) -> ConfigRoutingSnapshot {
             .filter_map(|entry| entry.0.as_deref().map(str::trim))
             .filter(|member| !member.is_empty())
             .count();
+        let members = group
+            .proxies
+            .iter()
+            .filter_map(|entry| entry.0.as_deref().map(str::trim))
+            .filter(|member| !member.is_empty())
+            .map(str::to_owned)
+            .collect();
         snapshot.groups.push(UpstreamDefinition {
             name: name.to_owned(),
             kind: kind.to_owned(),
@@ -821,6 +951,7 @@ pub fn config_snapshot(config: &MihomoConfig) -> ConfigRoutingSnapshot {
             disabled: group.disable.unwrap_or(false) || group.disabled.unwrap_or(false),
             selected: None,
             member_count,
+            members,
             dialer_proxy: group.dialer_proxy.clone(),
         });
     }
@@ -849,6 +980,7 @@ pub fn config_snapshot(config: &MihomoConfig) -> ConfigRoutingSnapshot {
                 disabled: provider.disable.unwrap_or(false) || provider.disabled.unwrap_or(false),
                 selected: None,
                 member_count: 0,
+                members: Vec::new(),
                 dialer_proxy: provider.dialer_proxy.clone(),
             });
         }
@@ -915,6 +1047,15 @@ pub fn definitions_from_proxies(value: &serde_json::Value) -> Vec<UpstreamDefini
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
             member_count: members.map_or(0, Vec::len),
+            members: members.map_or_else(Vec::new, |members| {
+                members
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|member| !member.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }),
             dialer_proxy: proxy
                 .get("dialer-proxy")
                 .and_then(serde_json::Value::as_str)
@@ -950,6 +1091,14 @@ mod tests {
         }
     }
 
+    fn group_with_members(name: &str, members: &[&str]) -> UpstreamDefinition {
+        UpstreamDefinition {
+            members: members.iter().map(|member| (*member).to_owned()).collect(),
+            member_count: members.len(),
+            ..definition(name, true, false)
+        }
+    }
+
     fn inventory(
         config: ConfigRoutingSnapshot,
         runtime: Option<RuntimeRoutingSnapshot>,
@@ -962,12 +1111,32 @@ mod tests {
         runtime: Option<RuntimeRoutingSnapshot>,
         endpoint: Endpoint,
     ) -> RoutingInventory {
+        let controller_endpoint = Endpoint::local(9090);
+        let listeners = vec![
+            listener(&endpoint, 4242, true),
+            listener(&controller_endpoint, 4242, false),
+        ];
         RoutingInventory::from_snapshots(
             Some(&config),
             Some(&endpoint),
             &SystemProxy::default(),
             runtime.as_ref(),
+            Some(ControllerProcessLink {
+                listeners: &listeners,
+                controller_endpoint: &controller_endpoint,
+            }),
         )
+    }
+
+    fn listener(endpoint: &Endpoint, pid: u32, proxy_process: bool) -> Listener {
+        Listener {
+            address: endpoint.host.clone(),
+            port: endpoint.port,
+            pid,
+            process: Some("mihomo.exe".to_owned()),
+            executable: None,
+            proxy_process,
+        }
     }
 
     fn linked_config() -> ConfigRoutingSnapshot {
@@ -1093,7 +1262,9 @@ mod tests {
         let runtime = RuntimeRoutingSnapshot {
             definitions: vec![
                 definition("DEFAULT-OUT", false, false),
-                definition("住宅代理", true, false),
+                group_with_members("住宅代理", &["住宅-节点", "DIRECT", "REJECT"]),
+                definition("住宅-节点", false, false),
+                definition("DISABLED-NODE", false, true),
             ],
             mode: "rule".to_owned(),
             rules: RoutingRulesSnapshot {
@@ -1117,6 +1288,178 @@ mod tests {
         assert!(
             inventory.rules.is_empty(),
             "an empty effective rule list must not fall back to YAML"
+        );
+    }
+
+    #[test]
+    fn upstream_name_hints_require_whole_ascii_tokens() {
+        for name in ["ISP", "ISP-出口", "isp节点", "节点_ISP_01"] {
+            assert!(upstream_match(name, UpstreamKind::Isp), "name: {name}");
+        }
+        for name in ["crisp", "myisp", "ISPish"] {
+            assert!(!upstream_match(name, UpstreamKind::Isp), "name: {name}");
+        }
+        for name in [
+            "residential",
+            "Residential-出口",
+            "住宅-节点",
+            "家宽",
+            "家庭宽带",
+        ] {
+            assert!(
+                upstream_match(name, UpstreamKind::Residential),
+                "name: {name}"
+            );
+        }
+        assert!(!upstream_match("住宅", UpstreamKind::LocalDefault));
+    }
+
+    #[test]
+    fn loaded_group_requires_a_usable_loaded_member() {
+        let config = config_snapshot_from_yaml(
+            "proxy-groups:\n  - {name: ISP-出口, type: Selector, proxies: [DIRECT, REJECT, ISP-DISABLED]}\n",
+        );
+        let runtime = RuntimeRoutingSnapshot {
+            definitions: vec![
+                group_with_members("ISP-出口", &["DIRECT", "REJECT", "ISP-DISABLED"]),
+                definition("ISP-DISABLED", false, true),
+            ],
+            proxies_available: true,
+            ..RuntimeRoutingSnapshot::default()
+        };
+        let inventory = inventory(config, Some(runtime));
+        assert!(inventory.upstreams.is_empty());
+        assert!(inventory.unavailable_upstreams.iter().any(|entry| {
+            entry.kind == UpstreamKind::Isp
+                && entry.name == "ISP-出口"
+                && entry.reason.contains("没有可用成员")
+        }));
+    }
+
+    #[test]
+    fn nested_groups_are_usable_but_cycles_are_not() {
+        let config = config_snapshot_from_yaml(
+            "proxy-groups:\n  - {name: ISP-A-出口, type: Selector, proxies: [ISP-B-内层]}\n",
+        );
+        let runtime = RuntimeRoutingSnapshot {
+            definitions: vec![
+                group_with_members("ISP-A-出口", &["ISP-B-内层"]),
+                group_with_members("ISP-B-内层", &["ISP-节点"]),
+                definition("ISP-节点", false, false),
+            ],
+            proxies_available: true,
+            ..RuntimeRoutingSnapshot::default()
+        };
+        let usable_inventory = inventory(config, Some(runtime));
+        assert_eq!(usable_inventory.upstreams.len(), 1);
+        assert_eq!(
+            usable_inventory.upstreams[0].target.as_deref(),
+            Some("ISP-A-出口")
+        );
+
+        let cyclic_config = config_snapshot_from_yaml(
+            "proxy-groups:\n  - {name: ISP-A-出口, type: Selector, proxies: [ISP-B-内层]}\n",
+        );
+        let cyclic_runtime = RuntimeRoutingSnapshot {
+            definitions: vec![
+                group_with_members("ISP-A-出口", &["ISP-B-内层"]),
+                group_with_members("ISP-B-内层", &["ISP-A-出口"]),
+            ],
+            proxies_available: true,
+            ..RuntimeRoutingSnapshot::default()
+        };
+        let cyclic = inventory(cyclic_config, Some(cyclic_runtime));
+        assert!(cyclic.upstreams.is_empty());
+        assert!(cyclic.unavailable_upstreams.iter().any(|entry| {
+            entry.kind == UpstreamKind::Isp && entry.reason.contains("没有可用成员")
+        }));
+    }
+
+    #[test]
+    fn upstream_group_depth_is_bounded() {
+        let mut definitions = Vec::new();
+        for index in 0..=MAX_UPSTREAM_DEPTH {
+            let name = format!("ISP-GROUP-{index}");
+            let next = format!("ISP-GROUP-{}", index + 1);
+            definitions.push(group_with_members(&name, &[&next]));
+        }
+        let leaf = format!("ISP-GROUP-{}", MAX_UPSTREAM_DEPTH + 1);
+        definitions.push(definition(&leaf, false, false));
+        let by_name = runtime_definition_index(&definitions);
+        assert!(!definition_is_usable(
+            by_name["ISP-GROUP-0"],
+            &by_name,
+            &mut BTreeSet::new()
+        ));
+    }
+
+    #[test]
+    fn local_default_group_must_resolve_to_a_usable_loaded_outbound() {
+        let config = linked_config();
+        let mut unusable_runtime = runtime_with_rules("DEFAULT-OUT");
+        unusable_runtime.definitions = vec![
+            group_with_members("DEFAULT-OUT", &["DIRECT", "DISABLED-NODE"]),
+            definition("DISABLED-NODE", false, true),
+        ];
+        assert!(inventory(config.clone(), Some(unusable_runtime))
+            .unresolved_local_default
+            .is_some());
+
+        let mut usable_runtime = runtime_with_rules("DEFAULT-OUT");
+        usable_runtime.definitions = vec![
+            group_with_members("DEFAULT-OUT", &["INNER"]),
+            group_with_members("INNER", &["NODE"]),
+            definition("NODE", false, false),
+        ];
+        let usable = inventory(config, Some(usable_runtime));
+        assert_eq!(usable.upstreams.len(), 1);
+        assert_eq!(usable.upstreams[0].target.as_deref(), Some("DEFAULT-OUT"));
+        assert!(usable.unresolved_local_default.is_none());
+    }
+
+    #[test]
+    fn local_default_linkage_preserves_address_family_and_wildcard_semantics() {
+        let ipv4_config = config_snapshot_from_yaml(
+            "mode: rule\nmixed-port: 7891\nallow-lan: true\nbind-address: 0.0.0.0\nrules:\n  - MATCH,DEFAULT-OUT\n",
+        );
+        let runtime = runtime_with_rules("DEFAULT-OUT");
+        assert_eq!(
+            inventory_with_endpoint(
+                ipv4_config.clone(),
+                Some(runtime.clone()),
+                Endpoint::local(7891)
+            )
+            .upstreams
+            .len(),
+            1
+        );
+        assert!(inventory_with_endpoint(
+            ipv4_config,
+            Some(runtime.clone()),
+            Endpoint::new("::1", 7891)
+        )
+        .unresolved_local_default
+        .is_some());
+
+        let dual_config = config_snapshot_from_yaml(
+            "mode: rule\nmixed-port: 7891\nallow-lan: true\nbind-address: '*'\nrules:\n  - MATCH,DEFAULT-OUT\n",
+        );
+        for endpoint in [Endpoint::local(7891), Endpoint::new("::1", 7891)] {
+            assert_eq!(
+                inventory_with_endpoint(dual_config.clone(), Some(runtime.clone()), endpoint)
+                    .upstreams
+                    .len(),
+                1
+            );
+        }
+
+        let specific_ipv6 = config_snapshot_from_yaml(
+            "mode: rule\nmixed-port: 7891\nallow-lan: true\nbind-address: '::1'\nrules:\n  - MATCH,DEFAULT-OUT\n",
+        );
+        assert!(
+            inventory_with_endpoint(specific_ipv6, Some(runtime), Endpoint::new("::", 7891))
+                .unresolved_local_default
+                .is_some()
         );
     }
 
@@ -1192,7 +1535,14 @@ mod tests {
         ));
 
         assert_eq!(snapshot.mode, "rule");
-        assert_eq!(snapshot.proxy_ports, vec![7891, 7892, 7893]);
+        assert_eq!(
+            snapshot.listen_endpoints,
+            vec![
+                Endpoint::local(7891),
+                Endpoint::local(7892),
+                Endpoint::local(7893)
+            ]
+        );
         assert_eq!(snapshot.total_rules, MAX_RULES + 10);
         assert_eq!(snapshot.rules.len(), MAX_RULES);
         assert_eq!(snapshot.default_outbound.as_deref(), Some("SECOND-OUT"));
@@ -1224,6 +1574,139 @@ mod tests {
         assert_eq!(snapshot.rule_summary.total, MAX_RULES + 4);
         assert_eq!(snapshot.rule_summary.proxy_rules, MAX_RULES + 4);
         assert_eq!(snapshot.invalid_entries, 1);
+    }
+
+    #[test]
+    fn local_default_requires_verified_same_process_listener_ownership() {
+        fn inventory_with_process(proxy_pid: u32, controller_pid: u32) -> RoutingInventory {
+            let endpoint = Endpoint::local(7891);
+            let controller_endpoint = Endpoint::local(9090);
+            let listeners = vec![
+                listener(&endpoint, proxy_pid, true),
+                listener(&controller_endpoint, controller_pid, false),
+            ];
+            RoutingInventory::from_snapshots(
+                Some(&linked_config()),
+                Some(&endpoint),
+                &SystemProxy::default(),
+                Some(&runtime_with_rules("DEFAULT-OUT")),
+                Some(ControllerProcessLink {
+                    listeners: &listeners,
+                    controller_endpoint: &controller_endpoint,
+                }),
+            )
+        }
+
+        assert_eq!(inventory_with_process(4242, 4242).upstreams.len(), 1);
+        for (proxy_pid, controller_pid) in [(4242, 4243), (0, 4242), (4242, 0), (0, 0)] {
+            let inventory = inventory_with_process(proxy_pid, controller_pid);
+            assert!(
+                inventory.upstreams.is_empty(),
+                "unverified PIDs {proxy_pid}/{controller_pid} must not produce LocalDefault"
+            );
+            assert!(inventory.unresolved_local_default.is_some());
+        }
+    }
+
+    #[test]
+    fn local_default_process_link_fails_closed_on_ambiguity_or_missing_evidence() {
+        let endpoint = Endpoint::local(7891);
+        let controller_endpoint = Endpoint::local(9090);
+        let controller_listener = listener(&controller_endpoint, 4242, false);
+        let proxy_listener = listener(&endpoint, 4242, true);
+
+        assert!(!ControllerProcessLink {
+            listeners: &[],
+            controller_endpoint: &controller_endpoint,
+        }
+        .selected_proxy_shares_controller_process(&endpoint));
+        assert!(!ControllerProcessLink {
+            listeners: std::slice::from_ref(&proxy_listener),
+            controller_endpoint: &controller_endpoint,
+        }
+        .selected_proxy_shares_controller_process(&endpoint));
+        assert!(!ControllerProcessLink {
+            listeners: std::slice::from_ref(&controller_listener),
+            controller_endpoint: &controller_endpoint,
+        }
+        .selected_proxy_shares_controller_process(&endpoint));
+
+        for ambiguous in [
+            vec![
+                proxy_listener.clone(),
+                listener(&endpoint, 4243, true),
+                controller_listener.clone(),
+            ],
+            vec![
+                proxy_listener.clone(),
+                controller_listener.clone(),
+                listener(&controller_endpoint, 4243, false),
+            ],
+        ] {
+            assert!(!ControllerProcessLink {
+                listeners: &ambiguous,
+                controller_endpoint: &controller_endpoint,
+            }
+            .selected_proxy_shares_controller_process(&endpoint));
+        }
+    }
+
+    #[test]
+    fn local_default_process_link_normalizes_ipv6_and_preserves_family() {
+        let endpoint = Endpoint::new("0:0:0:0:0:0:0:1", 7891);
+        let controller_endpoint = Endpoint::new("0:0:0:0:0:0:0:1", 9090);
+        let listeners = vec![
+            listener(&endpoint, 4242, true),
+            listener(&controller_endpoint, 4242, false),
+        ];
+        assert!(ControllerProcessLink {
+            listeners: &listeners,
+            controller_endpoint: &controller_endpoint,
+        }
+        .selected_proxy_shares_controller_process(&Endpoint::new("::1", 7891)));
+
+        let normalized_controller = Endpoint::new("::1", 9090);
+        assert!(ControllerProcessLink {
+            listeners: &[
+                listener(&Endpoint::new("::1", 7891), 4242, true),
+                listener(&controller_endpoint, 4242, false),
+            ],
+            controller_endpoint: &normalized_controller,
+        }
+        .selected_proxy_shares_controller_process(&Endpoint::new("::1", 7891)));
+
+        // Each side must match its own endpoint without crossing families. The
+        // proxy and controller may themselves use different families.
+        assert!(!ControllerProcessLink {
+            listeners: &[
+                listener(&Endpoint::new("::1", 7891), 4242, true),
+                listener(&normalized_controller, 4242, false),
+            ],
+            controller_endpoint: &normalized_controller,
+        }
+        .selected_proxy_shares_controller_process(&Endpoint::local(7891)));
+        assert!(!ControllerProcessLink {
+            listeners: &[
+                listener(&Endpoint::new("::1", 7891), 4242, true),
+                listener(&Endpoint::local(9090), 4242, false),
+            ],
+            controller_endpoint: &normalized_controller,
+        }
+        .selected_proxy_shares_controller_process(&Endpoint::new("::1", 7891)));
+    }
+
+    #[test]
+    fn local_default_requires_explicit_process_link_context() {
+        let endpoint = Endpoint::local(7891);
+        let inventory = RoutingInventory::from_snapshots(
+            Some(&linked_config()),
+            Some(&endpoint),
+            &SystemProxy::default(),
+            Some(&runtime_with_rules("DEFAULT-OUT")),
+            None,
+        );
+        assert!(inventory.upstreams.is_empty());
+        assert!(inventory.unresolved_local_default.is_some());
     }
 
     #[test]
@@ -1376,7 +1859,7 @@ sub-rules:
         ];
         assert_eq!(connections[2].disposition(), ConnectionDisposition::Reject);
         assert_eq!(ConnectionDisposition::Reject.label(), "拒绝");
-        let inventory = inventory(
+        let sampled_inventory = inventory(
             linked_config(),
             Some(RuntimeRoutingSnapshot {
                 connections,
@@ -1384,12 +1867,21 @@ sub-rules:
                 ..RuntimeRoutingSnapshot::default()
             }),
         );
-        assert_eq!(inventory.connections.len(), 4);
-        assert_eq!(inventory.connection_summary.total, 9);
-        assert_eq!(inventory.connection_summary.proxy, 1);
-        assert_eq!(inventory.connection_summary.direct, 1);
-        assert_eq!(inventory.connection_summary.reject, 1);
-        assert_eq!(inventory.connection_summary.unknown, 1);
+        assert_eq!(sampled_inventory.connections.len(), 4);
+        assert_eq!(sampled_inventory.connection_summary.total, Some(9));
+        assert_eq!(sampled_inventory.connection_summary.proxy, 1);
+        assert_eq!(sampled_inventory.connection_summary.direct, 1);
+        assert_eq!(sampled_inventory.connection_summary.reject, 1);
+        assert_eq!(sampled_inventory.connection_summary.unknown, 1);
+
+        let without_details = inventory(
+            linked_config(),
+            Some(RuntimeRoutingSnapshot {
+                ..RuntimeRoutingSnapshot::default()
+            }),
+        );
+        assert_eq!(without_details.connection_summary.total, None);
+        assert_eq!(without_details.connection_summary.proxy, 0);
     }
 
     #[test]

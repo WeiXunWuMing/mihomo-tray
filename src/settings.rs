@@ -40,7 +40,7 @@ impl Default for Settings {
         Self {
             schema_version: SETTINGS_SCHEMA,
             theme: ThemeChoice::System,
-            start_minimized: true,
+            start_minimized: false,
             close_to_tray: true,
             autostart: false,
             auto_discover: true,
@@ -143,27 +143,32 @@ impl Settings {
                 }
             }
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("无法创建设置目录：{}", parent.display()))?;
-        }
         let bytes = serde_json::to_vec_pretty(&self.clone().validated())?;
-        let temp = path.with_extension("json.tmp");
-        let result = (|| -> Result<()> {
-            let mut file = fs::File::create(&temp)
-                .with_context(|| format!("无法创建设置临时文件：{}", temp.display()))?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, path)
-                .with_context(|| format!("无法替换设置文件：{}", path.display()))?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result
+        write_atomic(path, &bytes)
     }
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建设置目录：{}", parent.display()))?;
+    }
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    let result = (|| -> Result<()> {
+        let mut file = fs::File::create(&temp)
+            .with_context(|| format!("无法创建设置临时文件：{}", temp.display()))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path).with_context(|| format!("无法替换设置文件：{}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 impl ThemeChoice {
@@ -338,7 +343,7 @@ mod tests {
     fn missing_file_uses_safe_defaults() {
         let dir = TestDir::new();
         let (settings, warning) = Settings::load_from(&dir.settings_path()).unwrap();
-        assert!(settings.start_minimized);
+        assert!(!settings.start_minimized);
         assert!(settings.close_to_tray);
         assert!(!settings.autostart);
         assert!(settings.overlay.rules.is_empty());

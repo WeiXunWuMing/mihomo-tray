@@ -1,7 +1,10 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use mihomo_tray::config::MihomoConfig;
-use mihomo_tray::discovery::{client_from_config, discover, extract_groups, DiscoveryReport};
+use mihomo_tray::discovery::{
+    client_from_config, discover, extract_groups, DiscoveryReport, ProtocolSource,
+};
+use mihomo_tray::endpoint::{listen_address_matches, Endpoint, ProxyProtocol};
 use mihomo_tray::mihomo_api::VersionResponse;
 use mihomo_tray::system_proxy::ProxyReadState;
 use serde::Serialize;
@@ -70,6 +73,24 @@ fn print_json(value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn proxy_protocol_label(protocol: Option<ProxyProtocol>) -> &'static str {
+    protocol.map_or("协议未知", ProxyProtocol::label)
+}
+
+fn proxy_label(endpoint: &Endpoint, protocol: Option<ProxyProtocol>) -> String {
+    format!("{endpoint} ({})", proxy_protocol_label(protocol))
+}
+
+fn protocol_source_label(source: Option<ProtocolSource>) -> &'static str {
+    match source {
+        Some(ProtocolSource::Config) => "配置",
+        Some(ProtocolSource::SystemProxy) => "系统代理",
+        Some(ProtocolSource::Environment) => "环境变量",
+        Some(ProtocolSource::Observed) => "监听观察",
+        None => "未知/冲突",
+    }
+}
+
 fn print_detection(report: &DiscoveryReport) {
     println!("Mihomo Tray 自动发现");
     println!("====================");
@@ -90,7 +111,10 @@ fn print_detection(report: &DiscoveryReport) {
     };
     println!("系统代理: {system}");
     if let Some(endpoint) = &report.selected_proxy {
-        println!("推荐代理端口: {endpoint}");
+        println!(
+            "推荐代理端口: {}",
+            proxy_label(endpoint, report.selected_protocol)
+        );
     } else {
         println!("推荐代理端口: 未发现可用端口");
     }
@@ -98,10 +122,10 @@ fn print_detection(report: &DiscoveryReport) {
     if !report.controller_listeners.is_empty() {
         println!("\n控制器监听:");
         for listener in &report.controller_listeners {
-            let authenticated = report
-                .controllers
-                .iter()
-                .any(|controller| controller.endpoint.port == listener.port);
+            let authenticated = report.controllers.iter().any(|controller| {
+                controller.endpoint.port == listener.port
+                    && listen_address_matches(&listener.address, &controller.endpoint)
+            });
             println!(
                 "  {}:{:<6} PID={:<7} {:<12} {}",
                 listener.address,
@@ -137,11 +161,15 @@ fn print_detection(report: &DiscoveryReport) {
         } else {
             "不可连接"
         };
+        let protocol = proxy_protocol_label(candidate.protocol);
+        let source = protocol_source_label(candidate.protocol_source);
         println!(
-            "  {:<24} {:<6} 分数={:<3} {}",
-            candidate.endpoint.to_string(),
+            "  {:<24} {:<6} 分数={:<3} 协议={:<8} 来源={} {}",
+            candidate.endpoint,
             status,
             candidate.score,
+            protocol,
+            source,
             candidate.reasons.join("、")
         );
     }
@@ -194,7 +222,7 @@ fn run_doctor(report: &DiscoveryReport, config: Option<&MihomoConfig>) -> bool {
         report
             .selected_proxy
             .as_ref()
-            .map(ToString::to_string)
+            .map(|endpoint| proxy_label(endpoint, report.selected_protocol))
             .unwrap_or_default()
     );
     ok &= proxy_ok;
@@ -253,7 +281,7 @@ fn run_watch(config_path: Option<PathBuf>, interval: u64) -> Result<()> {
             report
                 .selected_proxy
                 .as_ref()
-                .map(ToString::to_string)
+                .map(|endpoint| proxy_label(endpoint, report.selected_protocol))
                 .unwrap_or_else(|| "none".into()),
             system_proxy,
             if controllers.is_empty() {

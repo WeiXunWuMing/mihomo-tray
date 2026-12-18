@@ -37,9 +37,9 @@ impl TrayController {
     pub fn new(actions: Sender<Action>, ctx: egui::Context, smoke_test: bool) -> Result<Self> {
         let menu = Menu::new();
         let status = MenuItem::new("Mihomo Dock · 正在发现", false, None);
-        let panel = MenuItem::new("显示面板", true, None);
+        let panel = MenuItem::new("运行概览", true, None);
         let settings = MenuItem::new("设置", true, None);
-        let routing = MenuItem::new("路由与上游", true, None);
+        let routing = MenuItem::new("AI 分流", true, None);
         let refresh = MenuItem::new("立即刷新", true, None);
         let copy_proxy = MenuItem::new("复制代理地址", false, None);
         let dashboard = MenuItem::new("打开控制器页面", false, None);
@@ -47,9 +47,9 @@ impl TrayController {
         let quit = MenuItem::new("退出", true, None);
         menu.append(&status)?;
         menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&routing)?;
         menu.append(&panel)?;
         menu.append(&settings)?;
-        menu.append(&routing)?;
         menu.append(&refresh)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&copy_proxy)?;
@@ -182,9 +182,7 @@ impl TrayController {
         let online =
             report.primary_controller().is_some() && api.is_some_and(|api| api.error.is_none());
         let proxy = report
-            .selected_proxy
-            .as_ref()
-            .map(ToString::to_string)
+            .selected_proxy_label()
             .unwrap_or_else(|| "未发现".to_owned());
         let summary = match api {
             Some(api) => format!(
@@ -222,7 +220,7 @@ impl TrayController {
             }
         }
 
-        let copy_proxy_enabled = report.selected_proxy.is_some();
+        let copy_proxy_enabled = report.selected_proxy_url().is_some();
         if self.copy_proxy_enabled != copy_proxy_enabled {
             self.copy_proxy.set_enabled(copy_proxy_enabled);
             self.copy_proxy_enabled = copy_proxy_enabled;

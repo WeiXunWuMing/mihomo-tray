@@ -6,3 +6,12 @@
 .vscode/
 .idea/
 .DS_Store
+
+# Local secrets and machine-specific Claude settings
+.env
+.env.*
+!.env.example
+credentials.json
+ai-routes.dat
+secrets.json
+.claude/settings.local.json

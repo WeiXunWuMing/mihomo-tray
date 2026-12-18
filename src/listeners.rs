@@ -53,6 +53,9 @@ const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
 pub fn is_proxy_process(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
+    if name == "mihomo-dock.exe" {
+        return false;
+    }
     [
         "mihomo", "clash", "sing-box", "singbox", "v2ray", "xray", "hiddify", "wmsxwd", "verge",
     ]
@@ -257,6 +260,7 @@ mod tests {
 
     #[test]
     fn classifies_known_proxy_processes() {
+        assert!(!is_proxy_process("Mihomo-Dock.exe"));
         assert!(is_proxy_process("mihomo.exe"));
         assert!(is_proxy_process("clash-verge.exe"));
         assert!(is_proxy_process("sing-box.exe"));

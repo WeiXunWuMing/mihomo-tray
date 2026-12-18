@@ -10,7 +10,7 @@
 | `proxy-guard.ps1` | `platform::proxy_guard` | 改为关闭 / 观察 / 保护三种策略 |
 | `mumu-iproyal/start-relay.ps1` | `core::supervisor` | 多内核看护，路径不再写死 |
 | `panel-tun.ps1` | `provider::panel_sync` | 可选模块，默认关闭 |
-| `refresh-wmsxwd.ps1` | `provider::subscription` | 先兼容调用，后续原生实现 |
+| `refresh-wmsxwd.ps1` | 外部脚本 | 留给原客户端维护，工具仅检测本机代理 |
 | `zashboard/` | 外部面板 | 保留，自动使用当前控制器地址 |
 
 ## 2. 迁移原则
@@ -100,6 +100,6 @@
 
 - `config.yaml` 及备份
 - `mihomo-control.ps1`（应急恢复）
-- `refresh-wmsxwd.ps1`（兼容期）
+- `refresh-wmsxwd.ps1`（独立使用）
 - `zashboard/`
 - 内核和 geo 数据

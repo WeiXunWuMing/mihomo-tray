@@ -1,8 +1,8 @@
 //! Curated, GUI-independent metadata for selecting common AI services.
 //!
 //! Entries are hand-maintained static metadata as of [`PRESET_VERSION`]. They
-//! are intended only for display and selection: this is not a security
-//! blocklist, a routing policy, or a guarantee of complete or current coverage.
+//! drive both the service selector and the local HTTPS relay. They are not
+//! a security blocklist or a guarantee of complete or current coverage.
 //! Nothing in this module performs I/O, DNS resolution, or endpoint probing.
 
 #![forbid(unsafe_code)]
@@ -23,7 +23,37 @@ pub struct PresetService {
 /// Date-based catalog revision in `YYYY-MM-DD.N` form.
 ///
 /// Increment `N` when the curated metadata changes on the same date.
-pub const PRESET_VERSION: &str = "2026-12-18.1";
+pub const PRESET_VERSION: &str = "2026-12-18.3";
+
+/// Dedicated file, model and installer hosts keep the VPN's original route.
+/// shortcut: CONNECT hides URL paths, revisit for clients with URL-level routing.
+pub const DOWNLOADS: &[&str] = &[
+    "download.openai.com",
+    "downloads.openai.com",
+    "desktop-release.openai.com",
+    "download.chatgpt.com",
+    "downloads.chatgpt.com",
+    "downloads.claude.ai",
+    "downloads.claude.com",
+    "download.claude.ai",
+    "download.cursor.com",
+    "downloads.cursor.com",
+    "download.cursor.sh",
+    "downloads.cursor.sh",
+    "cdn-lfs.huggingface.co",
+    "cdn-lfs.hf.co",
+    "cdn-lfs-us-1.hf.co",
+    "cdn-lfs-eu-1.hf.co",
+    "xethub.hf.co",
+];
+
+pub fn is_download(domain: &str) -> bool {
+    normalized_domain(domain).is_some_and(|name| {
+        DOWNLOADS
+            .iter()
+            .any(|suffix| matches_domain_suffix(name, suffix))
+    })
+}
 
 /// Deterministically ordered, curated static AI-service metadata.
 ///
@@ -35,13 +65,35 @@ pub const AI_PRESETS: &[PresetService] = &[
     PresetService {
         id: "openai",
         label: "OpenAI / ChatGPT",
-        domains: &["openai.com", "chatgpt.com", "oaiusercontent.com"],
+        domains: &[
+            "openai.com",
+            "chatgpt.com",
+            "oaiusercontent.com",
+            "oaistatic.com",
+            "oaistatsig.com",
+            "sora.com",
+            "chat.com",
+            "searchgpt.com",
+            "cdn.openaimerge.com",
+            "chatgpt.livekit.cloud",
+        ],
         note: "ChatGPT 与 OpenAI API",
     },
     PresetService {
         id: "anthropic",
         label: "Anthropic / Claude",
-        domains: &["anthropic.com", "claude.ai"],
+        domains: &[
+            "anthropic.com",
+            "claude.ai",
+            "claude.com",
+            "claudeusercontent.com",
+            "claudeassets.com",
+            "claude.app",
+            "claude.dev",
+            "claude.site",
+            "claudemcpcontent.com",
+            "claudemcpclient.com",
+        ],
         note: "Claude 与 Anthropic API",
     },
     PresetService {
@@ -52,8 +104,47 @@ pub const AI_PRESETS: &[PresetService] = &[
             "aistudio.google.com",
             "generativelanguage.googleapis.com",
             "ai.google.dev",
+            "gemini.google",
+            "gemini.gstatic.com",
+            "geminiweb-pa.clients6.google.com",
+            "geminiweb-pa.clients.google.com",
+            "alkalicore-pa.clients.google.com",
+            "alkalicore-pa.clients6.google.com",
+            "alkalimakersuite-pa.clients.google.com",
+            "alkalimakersuite-pa.clients6.google.com",
+            "webchannel-alkalimakersuite-pa.clients.google.com",
+            "webchannel-alkalimakersuite-pa.clients6.google.com",
+            "appsgenaiserver-pa.clients.google.com",
+            "appsgenaiserver-pa.clients6.google.com",
+            "appsgenaiserver-pa.googleapis.com",
+            "generativeai.google",
+            "makersuite.google.com",
+            "ai.studio",
+            "cloudaicompanion.googleapis.com",
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "notebooklm.google.com",
+            "notebooklm.google",
+            "notebooklm.googleapis.com",
+            "notebooklm-pa.googleapis.com",
+            "labstailwind.pa.googleapis.com",
+            "antigravity.google",
+            "antigravity.google.com",
+            "antigravity.static.usercontent.goog",
+            "antigravity-pa.googleapis.com",
+            "antigravity.googleapis.com",
+            "aisandbox-pa.googleapis.com",
+            "labs.google",
+            "labs.google.com",
+            "flow.google",
+            "flow.google.com",
+            "deepmind.google",
+            "deepmind.com",
+            "aicode.googleapis.com",
+            "jules.google.com",
+            "jules.google",
         ],
-        note: "Gemini、AI Studio 与生成式 AI API",
+        note: "Gemini、AI Studio、NotebookLM 与 Antigravity",
     },
     PresetService {
         id: "microsoft-copilot",
@@ -64,7 +155,7 @@ pub const AI_PRESETS: &[PresetService] = &[
     PresetService {
         id: "perplexity",
         label: "Perplexity",
-        domains: &["perplexity.ai"],
+        domains: &["perplexity.ai", "perplexity.com", "pplx.ai"],
         note: "AI 搜索与问答",
     },
     PresetService {
@@ -94,13 +185,25 @@ pub const AI_PRESETS: &[PresetService] = &[
     PresetService {
         id: "github-copilot",
         label: "GitHub Copilot",
-        domains: &["githubcopilot.com"],
+        domains: &[
+            "githubcopilot.com",
+            "copilot-proxy.githubusercontent.com",
+            "copilot-api.github.com",
+            "copilot-workspace.githubnext.com",
+            "production-copilot-host-westus.webpubsub.azure.com",
+        ],
         note: "GitHub 编程助手",
     },
     PresetService {
         id: "cursor",
         label: "Cursor",
-        domains: &["cursor.com", "cursor.sh"],
+        domains: &[
+            "cursor.com",
+            "cursor.sh",
+            "cursorapi.com",
+            "cursorvm.com",
+            "cursor-cdn.com",
+        ],
         note: "AI 代码编辑器",
     },
     PresetService {
@@ -200,7 +303,7 @@ pub fn find_service(domain: &str) -> Option<&'static PresetService> {
 
 /// Matches `suffix` against `domain` only when it is the whole domain or starts
 /// immediately after a dot. Both arguments must be normalized ASCII domains.
-fn matches_domain_suffix(domain: &str, suffix: &str) -> bool {
+pub(crate) fn matches_domain_suffix(domain: &str, suffix: &str) -> bool {
     if domain.len() < suffix.len() {
         return false;
     }

@@ -30,6 +30,7 @@ enum PollKind {
 enum Command {
     RequestDiscovery(u64),
     InspectVpn,
+    SetConnectionConsent(bool),
     Stop,
     Configure(Settings),
 }
@@ -39,6 +40,7 @@ pub struct WorkerHandle {
     commands: Sender<Command>,
     stopped: Arc<AtomicBool>,
     next_generation: Arc<AtomicU64>,
+    connection_consent: Arc<AtomicBool>,
 }
 
 impl WorkerHandle {
@@ -56,6 +58,15 @@ impl WorkerHandle {
 
     pub fn configure(&self, settings: Settings) {
         let _ = self.commands.send(Command::Configure(settings));
+    }
+
+    /// Grant or withdraw session-only consent to collect sensitive connection
+    /// metadata. Withdrawal before the `/connections` phase prevents that
+    /// request. A request already dispatched cannot be recalled; the worker
+    /// discards its response and republishes connection details cleared.
+    pub fn set_connection_consent(&self, consent: bool) {
+        self.connection_consent.store(consent, Ordering::Release);
+        let _ = self.commands.send(Command::SetConnectionConsent(consent));
     }
 
     /// Queue a read-only VPN inspection for the background worker. Requests
@@ -105,6 +116,17 @@ impl ApiSnapshot {
         Self {
             error: Some(message.into()),
             ..Self::empty()
+        }
+    }
+
+    /// Remove every field sourced from sensitive `/connections` metadata.
+    /// Aggregate `/traffic` totals and ordinary routing state are preserved.
+    pub fn clear_connection_details(&mut self) {
+        self.active_connections = None;
+        self.memory_bytes = None;
+        if let Some(routing) = self.routing.as_mut() {
+            routing.connections.clear();
+            routing.active_connections = None;
         }
     }
 
@@ -192,15 +214,26 @@ impl Worker {
         let (updates, receiver) = mpsc::channel();
         let (commands, received) = mpsc::channel();
         let stopped = Arc::new(AtomicBool::new(false));
+        let connection_consent = Arc::new(AtomicBool::new(false));
         let handle = WorkerHandle {
             commands,
             stopped: Arc::clone(&stopped),
             next_generation: Arc::new(AtomicU64::new(0)),
+            connection_consent: Arc::clone(&connection_consent),
         };
         let worker_ctx = ctx.clone();
         let thread = std::thread::Builder::new()
             .name("mihomo-poll-worker".to_owned())
-            .spawn(move || run(settings, received, updates, stopped, worker_ctx))
+            .spawn(move || {
+                run(
+                    settings,
+                    received,
+                    updates,
+                    stopped,
+                    worker_ctx,
+                    connection_consent,
+                )
+            })
             .expect("failed to start Mihomo polling worker");
         (
             Self {
@@ -223,6 +256,11 @@ impl Worker {
     /// Request an on-demand read-only VPN inspection from the worker thread.
     pub fn request_vpn_inspection(&self) {
         self.handle.request_vpn_inspection();
+    }
+
+    /// Grant or withdraw sensitive connection collection for this session only.
+    pub fn set_connection_consent(&self, consent: bool) {
+        self.handle.set_connection_consent(consent);
     }
 
     pub fn stop(&mut self) {
@@ -353,6 +391,7 @@ fn run(
     updates: Sender<Update>,
     stopped: Arc<AtomicBool>,
     ctx: egui::Context,
+    connection_consent: Arc<AtomicBool>,
 ) {
     let mut settings = settings.validated();
     let mut client: Option<MihomoClient> = None;
@@ -415,6 +454,12 @@ fn run(
                     }
                 }
                 Ok(Command::InspectVpn) => vpn_requests.request(),
+                Ok(Command::SetConnectionConsent(consent)) => {
+                    connection_consent.store(consent, Ordering::Release);
+                    // Apply either choice on the next API poll instead of
+                    // waiting for the normal refresh interval.
+                    next_api = Instant::now();
+                }
                 Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
                 Err(mpsc::TryRecvError::Empty) => break,
             }
@@ -473,6 +518,11 @@ fn run(
                     }
                     Ok(Command::InspectVpn) => {
                         vpn_requests.request();
+                        continue;
+                    }
+                    Ok(Command::SetConnectionConsent(consent)) => {
+                        connection_consent.store(consent, Ordering::Release);
+                        next_api = Instant::now();
                         continue;
                     }
                     Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -552,7 +602,14 @@ fn run(
 
         if let Some(client) = client.as_ref() {
             let deadline = Instant::now() + API_POLL_TIMEOUT;
-            match poll_api(client, &stopped, deadline) {
+            let collect_connections = connection_consent.load(Ordering::Acquire);
+            match poll_api(
+                client,
+                &stopped,
+                deadline,
+                collect_connections,
+                Some(connection_consent.as_ref()),
+            ) {
                 Ok(snapshot) => {
                     if stopped.load(Ordering::Acquire) {
                         break;
@@ -583,6 +640,14 @@ fn run(
         }
         next_api = Instant::now() + Duration::from_secs(settings.refresh_interval_secs);
 
+        // Withdrawal takes effect even if a `/connections` request was already
+        // in flight when the user revoked consent. Never publish those details
+        // after the atomic flag has been cleared.
+        if !connection_consent.load(Ordering::Acquire) {
+            if let Some(snapshot) = update.api.as_mut() {
+                snapshot.clear_connection_details();
+            }
+        }
         if !publish_update(update, &updates, &ctx, &stopped) {
             break;
         }
@@ -659,6 +724,7 @@ fn error_discovery(config_path: Option<PathBuf>, message: String) -> DiscoveryRe
         controllers: Vec::new(),
         configured_controller: None,
         selected_proxy: None,
+        selected_protocol: None,
         config_routing: crate::routing::ConfigRoutingSnapshot::default(),
     }
 }
@@ -700,11 +766,18 @@ fn poll_endpoint<T>(
 
 /// Poll each endpoint independently. Any valid response establishes partial
 /// controller success, so a successful `/version` alone keeps `error` unset;
-/// other endpoint failures become warnings. Only all five requests failing is a
-/// total controller failure. Missing optional `/connections` counters are
-/// unknown values, not failures. The overall deadline is checked between
-/// phases; the per-request timeout bounds any single phase's overrun.
-fn poll_api(client: &MihomoClient, stopped: &AtomicBool, deadline: Instant) -> Result<ApiSnapshot> {
+/// other endpoint failures become warnings. Only all attempted requests failing
+/// is a total controller failure. `/traffic` supplies aggregate counters without
+/// connection metadata. `/connections` is attempted only with explicit consent;
+/// missing counters remain unknown values rather than zero. The overall deadline
+/// is checked between phases; the per-request timeout bounds any single overrun.
+fn poll_api(
+    client: &MihomoClient,
+    stopped: &AtomicBool,
+    deadline: Instant,
+    collect_connections: bool,
+    connection_consent: Option<&AtomicBool>,
+) -> Result<ApiSnapshot> {
     let mut snapshot = ApiSnapshot::empty();
     let mut warnings = Vec::new();
     let mut successes = 0;
@@ -741,16 +814,37 @@ fn poll_api(client: &MihomoClient, stopped: &AtomicBool, deadline: Instant) -> R
         &mut warnings,
         &mut successes,
     )?;
-    // `/connections` includes the same cumulative counters as `/traffic` and
-    // returns normally, so the GUI does not need a second, endless NDJSON stream.
-    let connections = poll_endpoint(
-        "/connections",
-        || client.connections(),
+    let traffic = poll_endpoint(
+        "/traffic",
+        || client.traffic(),
         stopped,
         deadline,
         &mut warnings,
         &mut successes,
     )?;
+    // Connection details are opt-in. Do not issue the request at all unless
+    // consent is active both when this poll started and when this phase begins.
+    let collect_connections = collect_connections
+        && connection_consent.is_none_or(|consent| consent.load(Ordering::Acquire));
+    let connections = if collect_connections {
+        let connections = poll_endpoint(
+            "/connections",
+            || client.connections(),
+            stopped,
+            deadline,
+            &mut warnings,
+            &mut successes,
+        )?;
+        if connection_consent.is_some_and(|consent| !consent.load(Ordering::Acquire)) {
+            // Consent was withdrawn while the request was in flight. Discard
+            // the response before it can enter a publishable snapshot.
+            None
+        } else {
+            connections
+        }
+    } else {
+        None
+    };
 
     if successes == 0 {
         anyhow::bail!("所有控制器 API 请求均失败：{}", warnings.join("；"));
@@ -793,9 +887,10 @@ fn poll_api(client: &MihomoClient, stopped: &AtomicBool, deadline: Instant) -> R
             .map(|proxies| proxies.keys().cloned().collect())
             .unwrap_or_default();
     }
+    if let Some(traffic) = traffic {
+        (snapshot.uploaded_total, snapshot.downloaded_total) = (traffic.up, traffic.down);
+    }
     if let Some(connections) = connections {
-        (snapshot.uploaded_total, snapshot.downloaded_total) =
-            connections_traffic_totals(&connections);
         runtime_routing.connections = connections
             .get("connections")
             .and_then(Value::as_array)
@@ -821,13 +916,6 @@ fn poll_api(client: &MihomoClient, stopped: &AtomicBool, deadline: Instant) -> R
         Some(warnings.join("；"))
     };
     Ok(snapshot)
-}
-
-fn connections_traffic_totals(connections: &Value) -> (Option<u64>, Option<u64>) {
-    (
-        connections.get("uploadTotal").and_then(Value::as_u64),
-        connections.get("downloadTotal").and_then(Value::as_u64),
-    )
 }
 
 fn poll_kind(
@@ -898,6 +986,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum MockReply {
         Response(u16, &'static [u8]),
+        ResponseOnRelease(u16, &'static [u8]),
         Stalled,
     }
 
@@ -948,11 +1037,27 @@ mod tests {
         }
 
         fn poll_automatic(&mut self) -> Result<ApiSnapshot> {
+            self.poll_with_consent(false, None)
+        }
+
+        fn poll_with_consent(
+            &mut self,
+            collect_connections: bool,
+            connection_consent: Option<&AtomicBool>,
+        ) -> Result<ApiSnapshot> {
             let client = self.client();
             let stopped = AtomicBool::new(false);
             let deadline = Instant::now() + POLL_TIMEOUT;
             std::thread::scope(|scope| {
-                let poll = scope.spawn(|| poll_api(&client, &stopped, deadline));
+                let poll = scope.spawn(|| {
+                    poll_api(
+                        &client,
+                        &stopped,
+                        deadline,
+                        collect_connections,
+                        connection_consent,
+                    )
+                });
                 for _ in 0..self.expected_requests {
                     let request = self
                         .requests
@@ -970,7 +1075,7 @@ mod tests {
 
         fn poll_api_with_deadline(&self, deadline: Instant) -> Result<ApiSnapshot> {
             let stopped = AtomicBool::new(false);
-            poll_api(&self.client(), &stopped, deadline)
+            poll_api(&self.client(), &stopped, deadline, false, None)
         }
 
         fn next_request(&self, expected: &str) -> MockRequest {
@@ -1115,6 +1220,10 @@ mod tests {
             requests.send(MockRequest { path, release }).unwrap();
             match reply {
                 MockReply::Response(status, body) => write_response(&mut stream, status, body),
+                MockReply::ResponseOnRelease(status, body) => {
+                    wait_for_release(released, &stop);
+                    write_response(&mut stream, status, body);
+                }
                 MockReply::Stalled => wait_for_release(released, &stop),
             }
             stream.shutdown(Shutdown::Both).ok();
@@ -1159,33 +1268,7 @@ mod tests {
     }
 
     #[test]
-    fn connections_response_supplies_traffic_totals() {
-        let response = serde_json::json!({
-            "connections": [],
-            "memory": 1234,
-            "uploadTotal": 12_345,
-            "downloadTotal": 67_890,
-        });
-        assert_eq!(
-            connections_traffic_totals(&response),
-            (Some(12_345), Some(67_890))
-        );
-    }
-
-    #[test]
-    fn missing_connections_traffic_totals_remain_unknown() {
-        let response = serde_json::json!({"connections": []});
-        assert_eq!(connections_traffic_totals(&response), (None, None));
-    }
-
-    #[test]
-    fn partial_connections_totals_preserve_unknown_fields() {
-        let response = serde_json::json!({"uploadTotal": 12_345});
-        assert_eq!(connections_traffic_totals(&response), (Some(12_345), None));
-    }
-
-    #[test]
-    fn poll_api_uses_connections_totals_without_opening_traffic_stream() {
+    fn default_poll_uses_traffic_totals_without_connection_metadata() {
         let mut api = MockApi::new(vec![
             (
                 "/version",
@@ -1198,11 +1281,8 @@ mod tests {
             ("/proxies", MockReply::Response(200, br#"{"proxies":{}}"#)),
             ("/rules", MockReply::Response(200, br#"{"rules":[]}"#)),
             (
-                "/connections",
-                MockReply::Response(
-                    200,
-                    br#"{"connections":[],"memory":4096,"uploadTotal":111,"downloadTotal":222}"#,
-                ),
+                "/traffic",
+                MockReply::Response(200, br#"{"up":111,"down":222}"#),
             ),
         ]);
         let snapshot = api.poll().unwrap();
@@ -1210,11 +1290,192 @@ mod tests {
         assert_eq!(snapshot.mode, "rule");
         assert_eq!(snapshot.uploaded_total, Some(111));
         assert_eq!(snapshot.downloaded_total, Some(222));
-        assert_eq!(snapshot.memory_bytes, Some(4096));
-        assert_eq!(snapshot.active_connections, Some(0));
+        assert_eq!(snapshot.memory_bytes, None);
+        assert_eq!(snapshot.active_connections, None);
+        let routing = snapshot.routing.as_ref().unwrap();
+        assert!(routing.connections.is_empty());
+        assert_eq!(routing.active_connections, None);
         assert_eq!(snapshot.error, None);
         assert_eq!(snapshot.warning, None);
         api.finish();
+    }
+
+    #[test]
+    fn consent_enables_connection_details_without_replacing_traffic_totals() {
+        let mut api = MockApi::new(vec![
+            (
+                "/version",
+                MockReply::Response(200, br#"{"version":"test","meta":true}"#),
+            ),
+            (
+                "/configs",
+                MockReply::Response(200, br#"{"mode":"rule","tun":{"enable":false}}"#),
+            ),
+            ("/proxies", MockReply::Response(200, br#"{"proxies":{}}"#)),
+            ("/rules", MockReply::Response(200, br#"{"rules":[]}"#)),
+            (
+                "/traffic",
+                MockReply::Response(200, br#"{"up":111,"down":222}"#),
+            ),
+            (
+                "/connections",
+                MockReply::Response(
+                    200,
+                    br#"{"connections":[{"metadata":{"host":"example.test","process":"private.exe","destinationIP":"192.0.2.1","destinationPort":"443"},"chains":["node-a"],"rule":"Rule","rulePayload":"example.test"}],"memory":4096,"uploadTotal":999,"downloadTotal":888}"#,
+                ),
+            ),
+        ]);
+        let snapshot = api.poll_with_consent(true, None).unwrap();
+        // `/traffic` remains the aggregate source even when details are enabled.
+        assert_eq!(snapshot.uploaded_total, Some(111));
+        assert_eq!(snapshot.downloaded_total, Some(222));
+        assert_eq!(snapshot.memory_bytes, Some(4096));
+        assert_eq!(snapshot.active_connections, Some(1));
+        let routing = snapshot.routing.as_ref().unwrap();
+        assert_eq!(routing.connections.len(), 1);
+        assert_eq!(routing.connections[0].host, "example.test");
+        assert_eq!(routing.connections[0].process, "private.exe");
+        assert_eq!(routing.active_connections, Some(1));
+        assert_eq!(snapshot.warning, None);
+        api.finish();
+    }
+
+    #[test]
+    fn withdrawing_consent_before_connections_phase_skips_the_request() {
+        let api = MockApi::new(vec![
+            (
+                "/version",
+                MockReply::Response(200, br#"{"version":"test","meta":true}"#),
+            ),
+            (
+                "/configs",
+                MockReply::Response(200, br#"{"mode":"rule","tun":{"enable":false}}"#),
+            ),
+            ("/proxies", MockReply::Response(200, br#"{"proxies":{}}"#)),
+            ("/rules", MockReply::Response(200, br#"{"rules":[]}"#)),
+            ("/traffic", MockReply::Stalled),
+        ]);
+        let consent = std::sync::Arc::new(AtomicBool::new(true));
+        let poll_consent = std::sync::Arc::clone(&consent);
+        let client = api.client().with_timeout(SERVER_TIMEOUT);
+        let poll = std::thread::spawn(move || {
+            poll_api(
+                &client,
+                &AtomicBool::new(false),
+                Instant::now() + SERVER_TIMEOUT,
+                true,
+                Some(&poll_consent),
+            )
+        });
+        for path in ["/version", "/configs", "/proxies", "/rules"] {
+            api.next_request(path).release();
+        }
+        let traffic = api.next_request("/traffic");
+        // Revoke while an earlier phase is in flight. The pending /connections
+        // phase must observe withdrawal and never reach the server.
+        consent.store(false, Ordering::Release);
+        traffic.release();
+        let snapshot = poll.join().unwrap().unwrap();
+        assert_eq!(snapshot.uploaded_total, None);
+        assert_eq!(snapshot.downloaded_total, None);
+        assert_eq!(snapshot.active_connections, None);
+        assert_eq!(snapshot.memory_bytes, None);
+        assert!(snapshot.routing.as_ref().unwrap().connections.is_empty());
+        assert!(
+            snapshot
+                .warning
+                .as_deref()
+                .is_none_or(|warning| !warning.contains("/connections")),
+            "withdrawn consent must not attempt /connections: {:?}",
+            snapshot.warning
+        );
+        api.finish();
+    }
+
+    #[test]
+    fn withdrawing_consent_during_connections_request_discards_the_response() {
+        let api = MockApi::new(vec![
+            (
+                "/version",
+                MockReply::Response(200, br#"{"version":"test","meta":true}"#),
+            ),
+            (
+                "/configs",
+                MockReply::Response(200, br#"{"mode":"rule","tun":{"enable":false}}"#),
+            ),
+            ("/proxies", MockReply::Response(200, br#"{"proxies":{}}"#)),
+            ("/rules", MockReply::Response(200, br#"{"rules":[]}"#)),
+            (
+                "/traffic",
+                MockReply::Response(200, br#"{"up":111,"down":222}"#),
+            ),
+            (
+                "/connections",
+                MockReply::ResponseOnRelease(
+                    200,
+                    br#"{"connections":[{"metadata":{"host":"example.test","process":"private.exe","destinationIP":"192.0.2.1","destinationPort":"443"},"chains":["node-a"]}],"memory":4096}"#,
+                ),
+            ),
+        ]);
+        let consent = std::sync::Arc::new(AtomicBool::new(true));
+        let poll_consent = std::sync::Arc::clone(&consent);
+        let client = api.client().with_timeout(SERVER_TIMEOUT);
+        let poll = std::thread::spawn(move || {
+            poll_api(
+                &client,
+                &AtomicBool::new(false),
+                Instant::now() + SERVER_TIMEOUT,
+                true,
+                Some(&poll_consent),
+            )
+        });
+        for path in ["/version", "/configs", "/proxies", "/rules", "/traffic"] {
+            api.next_request(path).release();
+        }
+        let connections = api.next_request("/connections");
+        // The request has reached the mock, so this exercises withdrawal while
+        // the sensitive response is in flight rather than before the phase.
+        consent.store(false, Ordering::Release);
+        connections.release();
+        let snapshot = poll.join().unwrap().unwrap();
+        assert_eq!(snapshot.uploaded_total, Some(111));
+        assert_eq!(snapshot.downloaded_total, Some(222));
+        assert_eq!(snapshot.active_connections, None);
+        assert_eq!(snapshot.memory_bytes, None);
+        assert!(snapshot.routing.as_ref().unwrap().connections.is_empty());
+        assert_eq!(snapshot.warning, None);
+        api.finish();
+    }
+    #[test]
+    fn clearing_connection_details_preserves_aggregate_traffic() {
+        let mut snapshot = ApiSnapshot {
+            version: "test".to_owned(),
+            uploaded_total: Some(111),
+            downloaded_total: Some(222),
+            active_connections: Some(1),
+            memory_bytes: Some(4096),
+            routing: Some(crate::routing::RuntimeRoutingSnapshot {
+                connections: vec![
+                    crate::routing::ConnectionRoute::from_api(&serde_json::json!({
+                        "metadata": {"host": "example.test", "process": "private.exe"},
+                        "chains": ["node-a"]
+                    }))
+                    .unwrap(),
+                ],
+                active_connections: Some(1),
+                ..crate::routing::RuntimeRoutingSnapshot::default()
+            }),
+            ..ApiSnapshot::empty()
+        };
+        snapshot.clear_connection_details();
+        assert_eq!(snapshot.version, "test");
+        assert_eq!(snapshot.uploaded_total, Some(111));
+        assert_eq!(snapshot.downloaded_total, Some(222));
+        assert_eq!(snapshot.active_connections, None);
+        assert_eq!(snapshot.memory_bytes, None);
+        let routing = snapshot.routing.as_ref().unwrap();
+        assert!(routing.connections.is_empty());
+        assert_eq!(routing.active_connections, None);
     }
 
     #[test]
@@ -1227,10 +1488,7 @@ mod tests {
                 MockReply::Response(200, br#"{"proxies":{"\u8282\u70b9\u9009\u62e9":{"type":"Selector","now":"node-a","all":["node-a","node-b"]},"node-a":{"type":"Shadowsocks"},"node-b":{"type":"Shadowsocks"}}}"#),
             ),
             ("/rules", MockReply::Response(500, br#"{}"#)),
-            (
-                "/connections",
-                MockReply::Response(200, br#"{"connections":[{},{}],"memory":4096,"uploadTotal":111}"#),
-            ),
+            ("/traffic", MockReply::Response(200, br#"{"up":111}"#)),
         ]);
         let snapshot = api.poll().unwrap();
         assert_eq!(snapshot.version, "partial");
@@ -1238,8 +1496,8 @@ mod tests {
         assert_eq!(snapshot.groups.len(), 1);
         assert_eq!(snapshot.current_node(), Some("node-a"));
         assert_eq!(snapshot.node_names.len(), 3);
-        assert_eq!(snapshot.active_connections, Some(2));
-        assert_eq!(snapshot.memory_bytes, Some(4096));
+        assert_eq!(snapshot.active_connections, None);
+        assert_eq!(snapshot.memory_bytes, None);
         assert_eq!(snapshot.uploaded_total, Some(111));
         assert_eq!(snapshot.downloaded_total, None);
         assert_eq!(snapshot.error, None);
@@ -1262,7 +1520,7 @@ mod tests {
             ("/configs", MockReply::Response(500, br#"{}"#)),
             ("/proxies", MockReply::Response(500, br#"{}"#)),
             ("/rules", MockReply::Response(500, br#"{}"#)),
-            ("/connections", MockReply::Response(500, br#"{}"#)),
+            ("/traffic", MockReply::Response(500, br#"{}"#)),
         ]);
         let snapshot = api.poll().unwrap();
         assert_eq!(snapshot.version, "reachable");
@@ -1271,7 +1529,8 @@ mod tests {
         assert!(warning.contains("/configs"));
         assert!(warning.contains("/proxies"));
         assert!(warning.contains("/rules"));
-        assert!(warning.contains("/connections"));
+        assert!(warning.contains("/traffic"));
+        assert!(!warning.contains("/connections"));
         api.finish();
     }
 
@@ -1282,7 +1541,7 @@ mod tests {
             ("/configs", MockReply::Response(500, br#"{}"#)),
             ("/proxies", MockReply::Response(500, br#"{}"#)),
             ("/rules", MockReply::Response(500, br#"{}"#)),
-            ("/connections", MockReply::Response(500, br#"{}"#)),
+            ("/traffic", MockReply::Response(500, br#"{}"#)),
         ]);
         let error = api.poll().unwrap_err();
         assert!(format!("{error:#}").contains("所有控制器 API 请求均失败"));
@@ -1302,7 +1561,13 @@ mod tests {
         let client = api.client().with_timeout(SERVER_TIMEOUT);
         let poll_stopped = std::sync::Arc::clone(&stopped);
         let poll = std::thread::spawn(move || {
-            poll_api(&client, &poll_stopped, Instant::now() + SERVER_TIMEOUT)
+            poll_api(
+                &client,
+                &poll_stopped,
+                Instant::now() + SERVER_TIMEOUT,
+                false,
+                None,
+            )
         });
 
         // The first response is automatic. Cancellation is armed before the
@@ -1323,7 +1588,7 @@ mod tests {
         let stopped = AtomicBool::new(false);
         let deadline = Instant::now() + DEADLINE_TEST_TIMEOUT;
         let started = Instant::now();
-        let poll = std::thread::spawn(move || poll_api(&client, &stopped, deadline));
+        let poll = std::thread::spawn(move || poll_api(&client, &stopped, deadline, false, None));
 
         // The server proves the request reached it before the deadline. Keep it
         // in flight past that deadline, then let the request timeout; later
@@ -1341,7 +1606,7 @@ mod tests {
         assert!(message.contains("所有控制器 API 请求均失败"));
         assert_timeout_warning(
             &message,
-            &["/configs", "/proxies", "/rules", "/connections"],
+            &["/configs", "/proxies", "/rules", "/traffic"],
             &["/version"],
         );
         api.finish();
@@ -1359,7 +1624,7 @@ mod tests {
         assert!(message.contains("所有控制器 API 请求均失败"));
         assert_timeout_warning(
             &message,
-            &["/version", "/configs", "/proxies", "/rules", "/connections"],
+            &["/version", "/configs", "/proxies", "/rules", "/traffic"],
             &[],
         );
         api.finish();
@@ -1377,7 +1642,7 @@ mod tests {
         let stopped = AtomicBool::new(false);
         let client = MihomoClient::new(api.endpoint.clone(), None).with_timeout(SERVER_TIMEOUT);
         let deadline = Instant::now() + POLL_TIMEOUT;
-        let poll = std::thread::spawn(move || poll_api(&client, &stopped, deadline));
+        let poll = std::thread::spawn(move || poll_api(&client, &stopped, deadline, false, None));
 
         let version = api.next_request("/version");
         assert!(
@@ -1396,11 +1661,7 @@ mod tests {
         assert_eq!(snapshot.version, "fast");
         assert_eq!(snapshot.error, None);
         let warning = snapshot.warning.unwrap();
-        assert_timeout_warning(
-            &warning,
-            &["/proxies", "/rules", "/connections"],
-            &["/configs"],
-        );
+        assert_timeout_warning(&warning, &["/proxies", "/rules", "/traffic"], &["/configs"]);
         api.finish();
     }
 
@@ -1570,6 +1831,7 @@ mod tests {
             commands,
             stopped: Arc::new(AtomicBool::new(false)),
             next_generation: Arc::new(AtomicU64::new(0)),
+            connection_consent: Arc::new(AtomicBool::new(false)),
         };
         assert_eq!(handle.request_discovery(), 1);
         assert_eq!(handle.request_discovery(), 2);
@@ -1581,6 +1843,34 @@ mod tests {
         };
         assert_eq!(first, 1);
         assert_eq!(second, 2);
+    }
+
+    #[test]
+    fn worker_handle_updates_session_consent_and_queues_each_change() {
+        let (commands, receiver) = mpsc::channel();
+        let consent = Arc::new(AtomicBool::new(false));
+        let handle = WorkerHandle {
+            commands,
+            stopped: Arc::new(AtomicBool::new(false)),
+            next_generation: Arc::new(AtomicU64::new(0)),
+            connection_consent: Arc::clone(&consent),
+        };
+        assert!(!consent.load(Ordering::Acquire));
+
+        handle.set_connection_consent(true);
+        assert!(consent.load(Ordering::Acquire));
+        assert!(matches!(
+            receiver.recv().unwrap(),
+            Command::SetConnectionConsent(true)
+        ));
+
+        handle.set_connection_consent(false);
+        assert!(!consent.load(Ordering::Acquire));
+        assert!(matches!(
+            receiver.recv().unwrap(),
+            Command::SetConnectionConsent(false)
+        ));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
@@ -1613,6 +1903,7 @@ mod tests {
             commands,
             stopped: Arc::new(AtomicBool::new(false)),
             next_generation: Arc::new(AtomicU64::new(0)),
+            connection_consent: Arc::new(AtomicBool::new(false)),
         };
         handle.request_vpn_inspection();
         assert!(matches!(receiver.recv().unwrap(), Command::InspectVpn));

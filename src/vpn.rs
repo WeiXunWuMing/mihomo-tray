@@ -60,6 +60,7 @@ const IPV4_ONLY_NOTICE: &str =
     "当前仅枚举 IPv4 地址和路由；IPv6、浏览器/应用代理及其他路由 compartment 未覆盖。";
 const RAS_NOTICE: &str =
     "未查询 Windows 内置 VPN 连接名称；可选查询需要 Win32_NetworkManagement_Rras 功能，且仍不能覆盖第三方 VPN。";
+const REQUIRED_NOTICES: [&str; 3] = [COVERAGE_NOTICE, IPV4_ONLY_NOTICE, RAS_NOTICE];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -142,14 +143,61 @@ impl VpnInventory {
         self.interfaces.truncate(MAX_INTERFACES);
         self.routes.truncate(MAX_ROUTES);
         self.profiles.truncate(MAX_PROFILES);
-        self.warnings.truncate(MAX_WARNINGS);
+        self.truncate_warnings();
+    }
+
+    fn truncate_warnings(&mut self) {
+        // Mandatory coverage notices describe the limits of every snapshot.
+        // Reserve room for the notices that are present, then keep the earliest
+        // query failures. A list containing only ordinary warnings still keeps
+        // the full MAX_WARNINGS budget.
+        let mut required = Vec::new();
+        for warning in &self.warnings {
+            if REQUIRED_NOTICES.contains(&warning.as_str()) && !required.contains(warning) {
+                required.push(warning.clone());
+            }
+        }
+        let ordinary_limit = MAX_WARNINGS.saturating_sub(required.len());
+        let mut retained = Vec::new();
+        for warning in std::mem::take(&mut self.warnings) {
+            if !REQUIRED_NOTICES.contains(&warning.as_str()) && retained.len() < ordinary_limit {
+                retained.push(warning);
+            }
+        }
+        self.warnings = required;
+        self.warnings.extend(retained);
     }
 }
 
 fn push_warning(inventory: &mut VpnInventory, warning: String) {
-    if inventory.warnings.len() < MAX_WARNINGS && !inventory.warnings.contains(&warning) {
-        inventory.warnings.push(warning);
+    if inventory.warnings.contains(&warning) {
+        return;
     }
+    if REQUIRED_NOTICES.contains(&warning.as_str()) {
+        // Native queries can fill the warning budget before inspect() appends
+        // the mandatory notices. Evict ordinary warnings rather than dropping
+        // a coverage limitation.
+        if inventory.warnings.len() >= MAX_WARNINGS {
+            let Some(position) = inventory
+                .warnings
+                .iter()
+                .position(|existing| !REQUIRED_NOTICES.contains(&existing.as_str()))
+            else {
+                return;
+            };
+            inventory.warnings.remove(position);
+        }
+    } else {
+        let required_count = inventory
+            .warnings
+            .iter()
+            .filter(|existing| REQUIRED_NOTICES.contains(&existing.as_str()))
+            .count();
+        if inventory.warnings.len() >= MAX_WARNINGS.saturating_sub(required_count) {
+            return;
+        }
+    }
+    inventory.warnings.push(warning);
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +300,7 @@ fn ipv4_route_destination(raw_destination: u32, mask: u32) -> Option<(String, u8
     Some((destination, prefix_len))
 }
 
-fn destination_with_prefix(destination: &str, prefix_len: u8) -> String {
+pub fn destination_with_prefix(destination: &str, prefix_len: u8) -> String {
     let destination = destination.trim();
     if destination.is_empty() || destination.contains('/') {
         destination.to_owned()
@@ -760,9 +808,9 @@ pub fn inspect() -> VpnInventory {
             false, // IP Helper + optional RAS cannot prove complete VPN coverage.
             degraded,
         );
-        push_warning(&mut inventory, COVERAGE_NOTICE.to_owned());
-        push_warning(&mut inventory, IPV4_ONLY_NOTICE.to_owned());
-        push_warning(&mut inventory, RAS_NOTICE.to_owned());
+        for notice in REQUIRED_NOTICES {
+            push_warning(&mut inventory, notice.to_owned());
+        }
         inventory.truncate();
         inventory
     }
@@ -1030,6 +1078,61 @@ mod tests {
         assert!(unavailable.routes.is_empty());
         assert!(unavailable.profiles.is_empty());
         assert!(unavailable.warnings[0].contains("仅支持 Windows"));
+    }
+
+    #[test]
+    fn mandatory_notices_survive_native_warning_pressure() {
+        let mut inventory = VpnInventory {
+            warnings: (0..MAX_WARNINGS)
+                .map(|index| format!("native-warning-{index}"))
+                .collect(),
+            ..VpnInventory::default()
+        };
+        // Exercise the same insertion path as inspect(): native warnings have
+        // already filled the budget when the mandatory notices are appended.
+        for notice in REQUIRED_NOTICES {
+            push_warning(&mut inventory, notice.to_owned());
+        }
+        inventory.truncate();
+        assert_eq!(inventory.warnings.len(), MAX_WARNINGS);
+        for notice in REQUIRED_NOTICES {
+            assert_eq!(
+                inventory
+                    .warnings
+                    .iter()
+                    .filter(|warning| warning.as_str() == notice)
+                    .count(),
+                1,
+                "missing or duplicated mandatory notice: {notice}"
+            );
+        }
+        assert_eq!(
+            inventory
+                .warnings
+                .iter()
+                .filter(|warning| !REQUIRED_NOTICES.contains(&warning.as_str()))
+                .count(),
+            MAX_WARNINGS - REQUIRED_NOTICES.len()
+        );
+    }
+
+    #[test]
+    fn mandatory_notices_are_retained_after_native_warnings_are_truncated() {
+        let mut inventory = VpnInventory {
+            warnings: (0..MAX_WARNINGS)
+                .map(|index| format!("native-warning-{index}"))
+                .collect(),
+            ..VpnInventory::default()
+        };
+        inventory.truncate();
+        for notice in REQUIRED_NOTICES {
+            push_warning(&mut inventory, notice.to_owned());
+        }
+        inventory.truncate();
+        for notice in REQUIRED_NOTICES {
+            assert!(inventory.warnings.iter().any(|warning| warning == notice));
+        }
+        assert_eq!(inventory.warnings.len(), MAX_WARNINGS);
     }
 
     #[test]

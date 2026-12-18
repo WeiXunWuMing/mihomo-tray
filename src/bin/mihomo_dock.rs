@@ -1,4 +1,5 @@
 //! Native tray entry point.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use anyhow::Result;
 use clap::Parser;
@@ -15,7 +16,15 @@ fn main() -> Result<()> {
     mihomo_tray::panic_output::install();
     let args = Args::parse();
     if let Err(error) = mihomo_tray::gui::run(args.minimized) {
-        eprintln!("Mihomo Dock 启动失败：{error:#}");
+        let message = format!("Mihomo Dock 启动失败：{error:#}");
+        eprintln!("{message}");
+        if !args.minimized {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Mihomo Dock")
+                .set_description(message)
+                .show();
+        }
         std::process::exit(1);
     }
     Ok(())

@@ -1,3 +1,5 @@
+use crate::endpoint::listen_address_endpoints;
+use crate::endpoint::Endpoint;
 use anyhow::{Context, Result};
 use serde::de::{IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -13,6 +15,10 @@ pub struct MihomoConfig {
     pub port: Option<u16>,
     #[serde(rename = "socks-port")]
     pub socks_port: Option<u16>,
+    #[serde(rename = "bind-address")]
+    pub bind_address: Option<String>,
+    #[serde(rename = "allow-lan")]
+    pub allow_lan: Option<bool>,
     #[serde(rename = "external-controller")]
     pub external_controller: Option<String>,
     #[serde(rename = "external-controller-unix")]
@@ -173,6 +179,8 @@ impl fmt::Debug for MihomoConfig {
             .field("mixed_port", &self.mixed_port)
             .field("port", &self.port)
             .field("socks_port", &self.socks_port)
+            .field("bind_address", &self.bind_address)
+            .field("allow_lan", &self.allow_lan)
             .field("external_controller", &self.external_controller)
             .field("external_controller_unix", &self.external_controller_unix)
             .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
@@ -219,6 +227,65 @@ impl MihomoConfig {
             .flatten()
             .collect()
     }
+
+    /// Listen addresses used by the top-level proxy ports. They are retained
+    /// for controller-link validation, not as unconditional TCP probe targets.
+    pub fn top_level_listen_addresses(&self) -> Vec<String> {
+        if self.allow_lan.unwrap_or(false) {
+            listen_address_endpoints(self.bind_address.as_deref().unwrap_or("*"), 0)
+                .into_iter()
+                .map(|endpoint| endpoint.host)
+                .collect()
+        } else {
+            vec!["127.0.0.1".to_owned()]
+        }
+    }
+
+    /// Sanitized listen endpoints declared by the top-level proxy ports and
+    /// named listeners. With `allow-lan: false`, top-level ports are loopback
+    /// only. Otherwise `bind-address` is used, defaulting to `"*"`; named
+    /// listeners use their own `listen` address, defaulting to `0.0.0.0`.
+    ///
+    /// Wildcard and non-local addresses are retained here for controller-link
+    /// validation. Discovery must normalize them before any local TCP probe.
+    pub fn proxy_endpoints(&self) -> Vec<Endpoint> {
+        let mut endpoints = Vec::new();
+        for port in self.proxy_ports() {
+            for host in self.top_level_listen_addresses() {
+                for endpoint in listen_address_endpoints(&host, port) {
+                    if !endpoints.contains(&endpoint) {
+                        endpoints.push(endpoint);
+                    }
+                }
+            }
+        }
+        for entry in &self.routing.listeners {
+            let Some(listener) = entry.0.as_ref() else {
+                continue;
+            };
+            let Some(port) = listener.port else {
+                continue;
+            };
+            for endpoint in
+                listen_address_endpoints(listener.listen.as_deref().unwrap_or("0.0.0.0"), port)
+            {
+                if !endpoints.contains(&endpoint) {
+                    endpoints.push(endpoint);
+                }
+            }
+        }
+        endpoints
+    }
+
+    /// Local-only discovery candidates derived from the configured endpoints.
+    /// Wildcards become family-preserving loopback addresses; remote hosts are
+    /// never returned and no hostname is resolved.
+    pub fn proxy_probe_endpoints(&self) -> Vec<Endpoint> {
+        self.proxy_endpoints()
+            .into_iter()
+            .filter_map(|endpoint| endpoint.local_probe_endpoint())
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -258,6 +325,91 @@ tun:
     fn ignores_null_secret() {
         let config: MihomoConfig = serde_yaml::from_str("secret: null\n").unwrap();
         assert_eq!(config.secret(), None);
+    }
+
+    #[test]
+    fn configured_listen_endpoints_respect_allow_lan_and_bind_address() {
+        let loopback: MihomoConfig =
+            serde_yaml::from_str("mixed-port: 7891\nallow-lan: false\nbind-address: '*'\n")
+                .unwrap();
+        assert_eq!(loopback.proxy_endpoints(), vec![Endpoint::local(7891)]);
+        assert_eq!(
+            loopback.proxy_probe_endpoints(),
+            vec![Endpoint::local(7891)]
+        );
+
+        let wildcard: MihomoConfig = serde_yaml::from_str(
+            "mixed-port: 7891\nport: 7892\nsocks-port: 7893\nallow-lan: true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            wildcard.proxy_endpoints(),
+            vec![
+                Endpoint::new("0.0.0.0", 7891),
+                Endpoint::new("::", 7891),
+                Endpoint::new("0.0.0.0", 7892),
+                Endpoint::new("::", 7892),
+                Endpoint::new("0.0.0.0", 7893),
+                Endpoint::new("::", 7893),
+            ]
+        );
+        assert_eq!(
+            wildcard.proxy_probe_endpoints(),
+            vec![
+                Endpoint::local(7891),
+                Endpoint::new("::1", 7891),
+                Endpoint::local(7892),
+                Endpoint::new("::1", 7892),
+                Endpoint::local(7893),
+                Endpoint::new("::1", 7893),
+            ]
+        );
+
+        let ipv6: MihomoConfig =
+            serde_yaml::from_str("mixed-port: 7891\nallow-lan: true\nbind-address: '::1'\n")
+                .unwrap();
+        assert_eq!(ipv6.proxy_endpoints(), vec![Endpoint::new("::1", 7891)]);
+        assert_eq!(
+            ipv6.proxy_probe_endpoints(),
+            vec![Endpoint::new("::1", 7891)]
+        );
+    }
+
+    #[test]
+    fn named_listeners_use_their_own_default_and_keep_linkage_hosts() {
+        let config: MihomoConfig = serde_yaml::from_str(
+            r#"
+mixed-port: 7891
+listeners:
+  - {name: default, type: mixed, port: 7892}
+  - {name: ipv6, type: mixed, port: 7893, listen: '::'}
+  - {name: wildcard, type: socks5, port: 7894, listen: '*'}
+  - {name: remote, type: socks5, port: 7895, listen: 192.0.2.10}
+  - malformed
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.proxy_endpoints(),
+            vec![
+                Endpoint::local(7891),
+                Endpoint::new("0.0.0.0", 7892),
+                Endpoint::new("::", 7893),
+                Endpoint::new("0.0.0.0", 7894),
+                Endpoint::new("::", 7894),
+                Endpoint::new("192.0.2.10", 7895),
+            ]
+        );
+        assert_eq!(
+            config.proxy_probe_endpoints(),
+            vec![
+                Endpoint::local(7891),
+                Endpoint::local(7892),
+                Endpoint::new("::1", 7893),
+                Endpoint::local(7894),
+                Endpoint::new("::1", 7894),
+            ]
+        );
     }
 
     #[test]

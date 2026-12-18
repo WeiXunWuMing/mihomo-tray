@@ -9,7 +9,7 @@ use crate::gui::worker::WorkerVpnState;
 use crate::overlay::{OverlayPlan, OverlayRule, OverlaySettings, OverlayTarget};
 use crate::presets::{self, AI_PRESETS};
 use crate::routing::{RoutingInventory, RuleDisposition, UpstreamKind};
-use crate::vpn::VpnVisibility;
+use crate::vpn::{destination_with_prefix, VpnRoute, VpnVisibility};
 use eframe::egui::{self, RichText};
 
 #[derive(Debug, Default)]
@@ -18,6 +18,8 @@ pub struct RoutingActions {
     pub save_drafts: bool,
     pub copy_yaml: Option<String>,
     pub export_yaml: Option<String>,
+    /// Explicit, session-only consent for collecting sensitive connection data.
+    pub set_connection_consent: Option<bool>,
 }
 
 pub fn render(
@@ -25,7 +27,7 @@ pub fn render(
     inventory: &RoutingInventory,
     vpn: &WorkerVpnState,
     settings: &mut OverlaySettings,
-    show_connections: &mut bool,
+    connection_consent: &mut bool,
 ) -> RoutingActions {
     let mut actions = RoutingActions::default();
 
@@ -57,7 +59,7 @@ pub fn render(
         if inventory.invalid_entries > 0 {
             ui.label(
                 RichText::new(format!(
-                    "配置与控制器响应中有 {} 个无法解析的条目，未计入有效规则。",
+                    "配置与控制器响应中有 {} 个无法解析的条目（包括非规则条目）；有效规则统计仅计入规则。",
                     inventory.invalid_entries
                 ))
                 .small()
@@ -135,7 +137,7 @@ pub fn render(
     ui.add_space(8.0);
     render_listeners(ui, inventory);
     ui.add_space(8.0);
-    render_connections(ui, inventory, show_connections);
+    render_connections(ui, inventory, connection_consent, &mut actions);
     ui.add_space(8.0);
     render_vpn(ui, vpn, &mut actions);
 
@@ -438,28 +440,55 @@ fn render_listeners(ui: &mut egui::Ui, inventory: &RoutingInventory) {
         });
 }
 
-fn render_connections(ui: &mut egui::Ui, inventory: &RoutingInventory, show: &mut bool) {
+fn render_connections(
+    ui: &mut egui::Ui,
+    inventory: &RoutingInventory,
+    consent: &mut bool,
+    actions: &mut RoutingActions,
+) {
     egui::CollapsingHeader::new("采样连接路由")
+        .id_salt("routing-connections-section")
         .default_open(false)
         .show(ui, |ui| {
             ui.label(
                 RichText::new(
-                    "连接明细可能包含目标域名和进程名，默认隐藏；仅显示控制器当前返回的少量样本。",
+                    "默认不读取逐连接的目标域名、进程或代理链；仍会读取规则、节点信息和 /traffic 汇总流量。连接明细可能包含敏感信息。",
                 )
                 .weak()
                 .small(),
             );
-            let mut requested = *show;
+            let mut requested = *consent;
             if ui
-                .checkbox(&mut requested, "显示采样连接明细（敏感）")
+                .checkbox(&mut requested, "允许采集并显示连接明细（敏感）")
                 .changed()
             {
-                *show = requested;
+                // Update the display gate in this frame as well. Waiting for the
+                // action to be applied after rendering would redraw retained rows
+                // once more after the user revoked consent.
+                *consent = requested;
+                actions.set_connection_consent = Some(requested);
+            }
+            ui.label(
+                RichText::new(
+                    "勾选后后台会额外读取 /connections，并保留最多 20 条样本；取消后停止采集并清除已保留样本。此选择仅对本次运行有效，不写入设置。",
+                )
+                .weak()
+                .small(),
+            );
+            if !*consent {
+                ui.label(
+                    RichText::new("未启用连接明细采集；不会显示连接记录或汇总。")
+                        .weak()
+                        .small(),
+                );
+                return;
             }
             let summary = &inventory.connection_summary;
+            let total = summary
+                .total
+                .map_or_else(|| "未知".to_owned(), |count| count.to_string());
             ui.label(format!(
-                "控制器活跃连接 {}；当前采样 {} 条（代理 {} / 直连 {} / 拒绝 {} / 未知 {}）。",
-                summary.total,
+                "控制器活跃连接 {total}；当前采样 {} 条（代理 {} / 直连 {} / 拒绝 {} / 未知 {}）。",
                 inventory.connections.len(),
                 summary.proxy,
                 summary.direct,
@@ -473,11 +502,8 @@ fn render_connections(ui: &mut egui::Ui, inventory: &RoutingInventory, show: &mu
                 .weak()
                 .small(),
             );
-            if !*show {
-                return;
-            }
             if inventory.connections.is_empty() {
-                ui.label(RichText::new("当前没有可显示的采样连接。").weak());
+                ui.label(RichText::new("尚未采集到可显示的采样连接。").weak());
                 return;
             }
             egui::ScrollArea::vertical()
@@ -604,10 +630,7 @@ fn render_vpn(ui: &mut egui::Ui, vpn: &WorkerVpnState, actions: &mut RoutingActi
                                 ui.label("度量");
                                 ui.end_row();
                                 for route in &inventory.routes {
-                                    ui.label(format!(
-                                        "{}/{}",
-                                        route.destination, route.prefix_len
-                                    ));
+                                    ui.label(route_destination(route));
                                     ui.add(egui::Label::new(&route.interface).truncate());
                                     ui.label(if route.gateway_is_zero { "是" } else { "否" });
                                     ui.label(route_type_label(&route.route_type));
@@ -748,6 +771,10 @@ fn interface_kind_label(kind: &str) -> &str {
     }
 }
 
+fn route_destination(route: &VpnRoute) -> String {
+    destination_with_prefix(&route.destination, route.prefix_len)
+}
+
 fn route_type_label(kind: &str) -> &str {
     match kind {
         "other" => "其他",
@@ -825,7 +852,7 @@ mod tests {
         let preset = preset_for_rule(&rule).expect("saved preset ID must resolve by ID");
         assert_eq!(preset.id, "openai");
         assert_eq!(preset.label, "OpenAI / ChatGPT");
-        assert_eq!(preset.domains.len(), 3);
+        assert!(preset.domains.contains(&"chatgpt.com"));
 
         let unknown = OverlayRule {
             service_id: Some("openai.com".to_owned()),
@@ -835,10 +862,195 @@ mod tests {
     }
 
     #[test]
+    fn route_destination_does_not_duplicate_prefixes() {
+        let route = VpnRoute {
+            interface: "测试接口".to_owned(),
+            destination: "0.0.0.0/0".to_owned(),
+            prefix_len: 0,
+            gateway_is_zero: true,
+            route_type: "direct".to_owned(),
+            metric: 1,
+        };
+        assert_eq!(route_destination(&route), "0.0.0.0/0");
+
+        let route = VpnRoute {
+            destination: "192.0.2.0".to_owned(),
+            prefix_len: 24,
+            ..route
+        };
+        assert_eq!(route_destination(&route), "192.0.2.0/24");
+    }
+
+    #[test]
     fn sampled_connection_labels_do_not_claim_full_coverage() {
         assert_eq!(ConnectionDisposition::Proxy.label(), "代理");
         assert_eq!(ConnectionDisposition::Direct.label(), "直连");
         assert_eq!(ConnectionDisposition::Reject.label(), "拒绝");
         assert_eq!(ConnectionDisposition::Unknown.label(), "未知");
+    }
+
+    fn painted_text(output: &egui::FullOutput) -> String {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(shape) => Some(shape.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn accesskit_text(output: &egui::FullOutput) -> String {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .into_iter()
+            .flat_map(|update| &update.nodes)
+            .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn render_frame(
+        ctx: &egui::Context,
+        inventory: &RoutingInventory,
+        settings: &mut OverlaySettings,
+        consent: &mut bool,
+        input: egui::RawInput,
+    ) -> (egui::FullOutput, RoutingActions) {
+        let mut actions = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            actions = Some(super::render(
+                ui,
+                inventory,
+                &WorkerVpnState::default(),
+                settings,
+                consent,
+            ));
+        });
+        output.textures_delta.clear();
+        (output, actions.expect("routing UI was not laid out"))
+    }
+
+    #[test]
+    fn withdrawing_connection_consent_hides_retained_rows_in_the_same_frame() {
+        const CONSENT_LABEL: &str = "允许采集并显示连接明细（敏感）";
+        const SENSITIVE: [&str; 4] = [
+            "private.example.test",
+            "private.exe",
+            "PRIVATE-CHAIN-SENTINEL",
+            "PRIVATE-DESTINATION-SENTINEL",
+        ];
+        let ctx = egui::Context::default();
+        design::apply(&ctx);
+        ctx.enable_accesskit();
+        ctx.memory_mut(|memory| memory.set_everything_is_visible(true));
+        let mut section_state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            &ctx,
+            egui::Id::NULL.with("routing-connections-section"),
+            false,
+        );
+        section_state.set_open(true);
+        section_state.store(&ctx);
+
+        let inventory = RoutingInventory {
+            connections: vec![crate::routing::ConnectionRoute {
+                process: SENSITIVE[1].to_owned(),
+                host: SENSITIVE[0].to_owned(),
+                destination: SENSITIVE[3].to_owned(),
+                chain: vec![SENSITIVE[2].to_owned()],
+                rule: "DomainSuffix".to_owned(),
+                payload: SENSITIVE[0].to_owned(),
+            }],
+            connection_summary: crate::routing::ConnectionSummary {
+                total: Some(424242),
+                proxy: 1,
+                direct: 0,
+                reject: 0,
+                unknown: 0,
+            },
+            ..RoutingInventory::default()
+        };
+        let mut consent = true;
+        let mut settings = OverlaySettings::default();
+
+        let input = |time| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720.0, 2000.0),
+            )),
+            time: Some(time),
+            ..Default::default()
+        };
+        let (first, first_actions) =
+            render_frame(&ctx, &inventory, &mut settings, &mut consent, input(1.0));
+        assert_eq!(first_actions.set_connection_consent, None);
+        let first_text = painted_text(&first);
+        let first_accesskit = accesskit_text(&first);
+        for value in SENSITIVE {
+            assert!(
+                first_text.contains(value),
+                "not painted: {value}\nPAINTED:\n{first_text}\nACCESSKIT:\n{first_accesskit}"
+            );
+            assert!(first_accesskit.contains(value), "not accessible: {value}");
+        }
+        assert!(first_text.contains("控制器活跃连接 424242"));
+
+        let checkbox_id = first
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .and_then(|update| {
+                update.nodes.iter().find_map(|(node_id, node)| {
+                    (node.role() == egui::accesskit::Role::CheckBox
+                        && node.label() == Some(CONSENT_LABEL))
+                    .then_some(*node_id)
+                })
+            })
+            .expect("consent checkbox must expose an AccessKit label and Click action");
+
+        // The action is a pure synthetic AccessKit request. No pointer, keyboard,
+        // desktop window, live controller or VPN query is involved.
+        let mut click = input(3.0);
+        click.events.push(egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: checkbox_id,
+                data: None,
+            },
+        ));
+        let (output, click_actions) =
+            render_frame(&ctx, &inventory, &mut settings, &mut consent, click);
+        assert!(
+            !consent,
+            "the local display gate must close in the click frame"
+        );
+        assert_eq!(click_actions.set_connection_consent, Some(false));
+        for value in SENSITIVE {
+            assert!(!painted_text(&output).contains(value), "painted: {value}");
+            assert!(
+                !accesskit_text(&output).contains(value),
+                "accessible: {value}"
+            );
+        }
+        let revoked_text = painted_text(&output);
+        assert!(!revoked_text.contains("424242"));
+        assert!(revoked_text.contains("不会显示连接记录或汇总"));
+
+        let (revocation, revocation_actions) =
+            render_frame(&ctx, &inventory, &mut settings, &mut consent, input(4.0));
+        assert_eq!(revocation_actions.set_connection_consent, None);
+        let revocation_text = painted_text(&revocation);
+        assert!(!revocation_text.contains("424242"));
+        for value in SENSITIVE {
+            assert!(!revocation_text.contains(value), "painted: {value}");
+            assert!(
+                !accesskit_text(&revocation).contains(value),
+                "accessible: {value}"
+            );
+        }
     }
 }

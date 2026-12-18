@@ -1,4 +1,4 @@
-use crate::endpoint::{parse_proxy_server, Endpoint};
+use crate::endpoint::{parse_proxy_server_address, Endpoint, ProxyProtocol};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
@@ -16,6 +16,10 @@ pub struct SystemProxy {
     pub enabled: bool,
     pub server: Option<String>,
     pub endpoint: Option<Endpoint>,
+    /// Wire protocol parsed from `ProxyServer`. Windows' per-protocol form only
+    /// exposes the selected `http`/`https` server, so that evidence is HTTP even
+    /// when the raw value has no scheme. `socks=` is not assumed to be HTTP.
+    pub protocol: Option<ProxyProtocol>,
     pub bypass: Option<String>,
     pub read_state: ProxyReadState,
 }
@@ -54,7 +58,9 @@ pub fn read_system_proxy() -> SystemProxy {
     };
     let server = key.get_value::<String, _>("ProxyServer").ok();
     let bypass = key.get_value::<String, _>("ProxyOverride").ok();
-    let endpoint = server.as_deref().and_then(parse_proxy_server);
+    let parsed = server.as_deref().and_then(parse_proxy_server_address);
+    let endpoint = parsed.as_ref().map(|(endpoint, _)| endpoint.clone());
+    let protocol = parsed.and_then(|(_, protocol)| protocol);
     let read_state = if !enabled {
         ProxyReadState::Disabled
     } else if endpoint.is_some() {
@@ -67,6 +73,7 @@ pub fn read_system_proxy() -> SystemProxy {
         enabled,
         server,
         endpoint,
+        protocol,
         bypass,
         read_state,
     }

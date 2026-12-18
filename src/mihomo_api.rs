@@ -142,10 +142,8 @@ pub struct VersionResponse {
 
 #[derive(Debug, Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
 pub struct TrafficTotals {
-    #[serde(default)]
-    pub up: u64,
-    #[serde(default)]
-    pub down: u64,
+    pub up: Option<u64>,
+    pub down: Option<u64>,
 }
 
 fn decode_first_json<R: Read, T: DeserializeOwned>(reader: R) -> Result<T> {
@@ -198,8 +196,20 @@ mod tests {
     fn reads_first_object_without_waiting_for_stream_eof() {
         let stream = Cursor::new(b"{\"up\":12,\"down\":34}\n{\"up\":56,\"down\":78}\n");
         let totals = decode_first_json::<_, TrafficTotals>(stream).unwrap();
-        assert_eq!(totals.up, 12);
-        assert_eq!(totals.down, 34);
+        assert_eq!(totals.up, Some(12));
+        assert_eq!(totals.down, Some(34));
+    }
+
+    #[test]
+    fn missing_traffic_counters_remain_unknown() {
+        for (raw, expected) in [
+            ("{}", (None, None)),
+            ("{\"up\":12}", (Some(12), None)),
+            ("{\"down\":34}", (None, Some(34))),
+        ] {
+            let totals = decode_first_json::<_, TrafficTotals>(Cursor::new(raw)).unwrap();
+            assert_eq!((totals.up, totals.down), expected);
+        }
     }
 
     #[test]

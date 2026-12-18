@@ -416,9 +416,11 @@ pub struct DockApp {
     /// including while the panel is hidden.
     settings_warning: Option<String>,
     show_traffic_table: bool,
-    /// Sensitive sampled connection metadata stays hidden until explicitly requested.
-    show_routing_connections: bool,
+    /// Session-only consent for collecting and displaying sensitive connection
+    /// metadata. It is never persisted in settings or enabled by default.
+    connection_consent: bool,
     routing_inventory: crate::routing::RoutingInventory,
+    ai: super::ai::Page,
     /// Generation of the newest manual refresh. A periodic update has generation
     /// zero and must not clear a newer request's busy state.
     requested_refresh_generation: u64,
@@ -446,7 +448,7 @@ impl DockApp {
         Ok(Self {
             saved_settings: settings.clone(),
             settings,
-            view: View::Panel,
+            view: View::Routing,
             data: AppData::default(),
             tray,
             worker,
@@ -472,8 +474,9 @@ impl DockApp {
             notice: None,
             settings_warning: None,
             show_traffic_table: false,
-            show_routing_connections: false,
+            connection_consent: false,
             routing_inventory: Default::default(),
+            ai: super::ai::Page::load(),
             requested_refresh_generation: 0,
             worker_settings,
             instance,
@@ -524,6 +527,7 @@ impl DockApp {
     }
 
     fn show_routing(&mut self, ctx: &egui::Context) {
+        self.ai.advanced = false;
         self.restore_panel(ctx, View::Routing);
     }
 
@@ -620,8 +624,14 @@ impl DockApp {
             }
 
             let api_generation = update.api_generation;
-            if let Some(snapshot) = update.api {
+            if let Some(mut snapshot) = update.api {
                 if api_generation == 0 || api_generation == self.requested_refresh_generation {
+                    // Final privacy gate: even a worker response that crossed
+                    // consent withdrawal in flight must never be retained or
+                    // rendered without current session consent.
+                    if !self.connection_consent {
+                        snapshot.clear_connection_details();
+                    }
                     if snapshot.error.is_some() {
                         // Do not leave an old rate looking live after the
                         // controller becomes unreachable.
@@ -665,6 +675,14 @@ impl DockApp {
             .discovery
             .as_ref()
             .map_or(&empty_system_proxy, |report| &report.system_proxy);
+        let process_link = self.data.discovery.as_ref().and_then(|report| {
+            report
+                .primary_controller()
+                .map(|controller| crate::routing::ControllerProcessLink {
+                    listeners: &report.listeners,
+                    controller_endpoint: &controller.endpoint,
+                })
+        });
         self.routing_inventory = crate::routing::RoutingInventory::from_snapshots(
             self.data
                 .discovery
@@ -676,12 +694,15 @@ impl DockApp {
                 .and_then(|report| report.selected_proxy.as_ref()),
             system_proxy,
             self.data.api.as_ref().and_then(|api| api.routing.as_ref()),
+            process_link,
         );
         self.routing_inventory.config_error = self
             .data
             .discovery
             .as_ref()
             .and_then(|report| report.config_error.clone());
+        self.ai
+            .discover(self.data.discovery.as_ref(), &self.routing_inventory);
     }
 
     /// Reconcile a settings file changed outside this process. The file is the
@@ -711,7 +732,7 @@ impl DockApp {
     fn process_actions(&mut self, ctx: &egui::Context) {
         while let Ok(action) = self.actions.try_recv() {
             match action {
-                Action::TogglePanel if self.panel_visibility.is_hidden() => self.show_panel(ctx),
+                Action::TogglePanel if self.panel_visibility.is_hidden() => self.show_routing(ctx),
                 Action::TogglePanel => self.hide_panel(ctx),
                 Action::ShowPanel => self.show_panel(ctx),
                 Action::ShowSettings => self.show_settings(ctx),
@@ -731,16 +752,28 @@ impl DockApp {
     }
 
     fn copy_proxy(&mut self, ctx: &egui::Context) {
-        let Some(endpoint) = self
+        let Some(proxy_url) = self
             .data
             .discovery
             .as_ref()
-            .and_then(|report| report.selected_proxy.as_ref())
+            .and_then(DiscoveryReport::selected_proxy_url)
         else {
-            self.set_notice("尚未发现可连接的代理端口", true);
+            let has_endpoint = self
+                .data
+                .discovery
+                .as_ref()
+                .and_then(|report| report.selected_proxy.as_ref())
+                .is_some();
+            self.set_notice(
+                if has_endpoint {
+                    "代理端口可连接，但协议未知或证据冲突；为避免复制错误的 HTTP 地址，已拒绝复制"
+                } else {
+                    "尚未发现可连接的代理端口"
+                },
+                true,
+            );
             return;
         };
-        let proxy_url = format!("http://{endpoint}");
         ctx.copy_text(proxy_url.clone());
         self.set_notice(format!("已复制代理地址 {proxy_url}"), false);
     }
@@ -983,8 +1016,8 @@ impl DockApp {
                     self.show_settings(ui.ctx());
                 }
                 if ui
-                    .small_button("路由")
-                    .on_hover_text("路由、上游与规则草稿")
+                    .small_button("AI 分流")
+                    .on_hover_text("配置 ISP、住宅代理与 AI 服务线路")
                     .clicked()
                 {
                     self.show_routing(ui.ctx());
@@ -1021,8 +1054,7 @@ impl DockApp {
                 .data
                 .discovery
                 .as_ref()
-                .and_then(|report| report.selected_proxy.as_ref())
-                .map(ToString::to_string)
+                .and_then(DiscoveryReport::selected_proxy_label)
                 .unwrap_or_else(|| "未发现".to_owned());
             property_row(ui, "推荐代理", &proxy);
             let system = self
@@ -1106,7 +1138,16 @@ impl DockApp {
                 if ui.button("打开控制器页面").clicked() {
                     self.open_dashboard(ui.ctx());
                 }
-                if ui.button("复制代理地址").clicked() {
+                if ui
+                    .add_enabled(
+                        self.data
+                            .discovery
+                            .as_ref()
+                            .is_some_and(|report| report.selected_proxy.is_some()),
+                        egui::Button::new("复制代理地址"),
+                    )
+                    .clicked()
+                {
                     self.copy_proxy(ui.ctx());
                 }
             });
@@ -1211,12 +1252,63 @@ impl DockApp {
 
     fn render_routing(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         ui.horizontal(|ui| {
-            if ui.button("← 返回").clicked() {
-                self.show_panel(ui.ctx());
-            }
-            ui.label(design::page_title("路由与上游"));
+            ui.label(design::page_title(if self.ai.advanced {
+                "高级与诊断"
+            } else {
+                "AI 分流"
+            }));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(if self.ai.advanced {
+                        "返回 AI 分流"
+                    } else {
+                        "高级与诊断"
+                    })
+                    .clicked()
+                {
+                    self.ai.advanced = !self.ai.advanced;
+                }
+                if ui.button("运行概览").clicked() {
+                    self.show_panel(ui.ctx());
+                }
+                if !self.ai.advanced {
+                    let busy = self.data.discovery_busy || self.data.api_busy;
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(if busy { "检测中…" } else { "重新检测" }),
+                        )
+                        .on_hover_text("重新读取本机代理端口和节点，不测试远端线路")
+                        .clicked()
+                    {
+                        self.request_refresh(ui.ctx());
+                    }
+                }
+                if !self.ai.advanced && self.settings_warning.is_none() {
+                    if let Some((message, false, _)) = &self.notice {
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("✓ {message}")).small())
+                                .truncate(),
+                        );
+                    }
+                }
+            });
         });
         ui.add_space(8.0);
+        if !self.ai.advanced {
+            if self.notice.as_ref().is_some_and(|(_, error, _)| *error)
+                || self.settings_warning.is_some()
+            {
+                self.render_notice(ui);
+            }
+            if let Some(result) = self.ai.render(ui, &self.data) {
+                match result {
+                    Ok(message) => self.set_notice(message, false),
+                    Err(error) => self.set_notice(format!("{error:#}"), true),
+                }
+            }
+            return;
+        }
         self.render_notice(ui);
         let scroll_height = (ui.available_height() - 42.0).max(120.0);
         egui::ScrollArea::vertical()
@@ -1229,8 +1321,23 @@ impl DockApp {
                     &self.routing_inventory,
                     &self.data.vpn,
                     &mut self.settings.overlay,
-                    &mut self.show_routing_connections,
+                    &mut self.connection_consent,
                 );
+                if let Some(consent) = actions.set_connection_consent {
+                    self.connection_consent = consent;
+                    self.worker.set_connection_consent(consent);
+                    if !consent {
+                        self.clear_connection_consent_state();
+                    }
+                    self.set_notice(
+                        if consent {
+                            "本次运行将采集连接明细；退出后不会保留此授权"
+                        } else {
+                            "已停止连接明细采集，并清除界面中的保留样本"
+                        },
+                        false,
+                    );
+                }
                 if actions.request_vpn {
                     self.worker.request_vpn_inspection();
                 }
@@ -1256,6 +1363,13 @@ impl DockApp {
                 }
             });
         });
+    }
+
+    fn clear_connection_consent_state(&mut self) {
+        if let Some(snapshot) = self.data.api.as_mut() {
+            snapshot.clear_connection_details();
+        }
+        self.refresh_routing_inventory();
     }
 
     fn render_settings(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -1415,7 +1529,7 @@ impl DockApp {
             }
             if ui
                 .button("恢复默认")
-                .on_hover_text("恢复默认设置并立即保存")
+                .on_hover_text("恢复常规设置与规则草稿，保留 ISP、住宅代理和分流设置")
                 .clicked()
             {
                 self.restore_defaults(ui.ctx());
@@ -1441,7 +1555,7 @@ fn write_new_yaml(path: &Path, yaml: &str) -> std::io::Result<()> {
     file.write_all(yaml.as_bytes())
 }
 
-fn mode_label(mode: &str) -> &str {
+pub(super) fn mode_label(mode: &str) -> &str {
     match mode {
         "rule" => "规则模式",
         "global" => "全局模式",
@@ -1655,7 +1769,7 @@ impl eframe::App for DockApp {
         }
         match self.instance.poll_show_request() {
             Ok(true) => {
-                self.show_panel(ctx);
+                self.show_routing(ctx);
                 if let Some(wake) = self.instance_wake.as_ref() {
                     wake.acknowledge();
                 }
@@ -1678,10 +1792,11 @@ impl eframe::App for DockApp {
                 self.should_quit = true;
             }
         } else if should_handle_application_escape(ctx, escape_pressed) {
-            if self.view == View::Panel {
-                self.hide_panel(ctx);
-            } else {
-                self.show_panel(ctx);
+            match self.view {
+                View::Routing if self.ai.advanced => self.ai.advanced = false,
+                View::Routing => self.hide_panel(ctx),
+                View::Panel => self.show_routing(ctx),
+                View::Settings => self.show_panel(ctx),
             }
         }
         if self.should_quit {
@@ -1767,7 +1882,7 @@ pub fn run(minimized: bool) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder {
             title: Some("Mihomo Dock".to_owned()),
-            inner_size: Some(PANEL_SIZE),
+            inner_size: Some(ROUTING_SIZE),
             min_inner_size: Some(Vec2::new(340.0, 460.0)),
             resizable: Some(false),
             visible: Some(!start_hidden),

@@ -20,7 +20,7 @@ const TARGET_WARNING: &str =
     "出站名称仅来自当前清单，未验证其真实身份、健康状况或出口类型；ISP/住宅标签不构成出口保证。";
 
 /// The user-selectable upstream category for an overlay rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OverlayTarget {
     /// The existing default outbound discovered on the local Mihomo instance.
@@ -597,7 +597,8 @@ mod tests {
         );
 
         assert!(plan.is_valid(), "{:?}", plan.errors);
-        assert_eq!(plan.rules.len(), 4);
+        let openai = presets::find_service("openai.com").unwrap();
+        assert_eq!(plan.rules.len(), 1 + openai.domains.len());
         assert_eq!(plan.rules[0].payload, "example.com");
         assert_eq!(plan.rules[1].payload, "openai.com");
         assert_eq!(plan.rules[2].payload, "chatgpt.com");
@@ -644,15 +645,12 @@ mod tests {
             .iter()
             .map(|rule| rule.payload.as_str())
             .collect::<Vec<_>>();
+        assert_eq!(payloads[0], "first.example.com");
         assert_eq!(
-            payloads,
-            vec![
-                "first.example.com",
-                "anthropic.com",
-                "claude.ai",
-                "last.example.com"
-            ]
+            &payloads[1..payloads.len() - 1],
+            presets::find_service("claude.ai").unwrap().domains
         );
+        assert_eq!(payloads.last(), Some(&"last.example.com"));
     }
 
     #[test]
@@ -710,7 +708,7 @@ mod tests {
     fn yaml_snippet_is_a_newline_terminated_sequence_without_rules_key_or_match() {
         let plan = OverlayPlan::build(
             &[
-                preset("openai", OverlayTarget::Isp),
+                preset("midjourney", OverlayTarget::Isp),
                 custom("example.com", OverlayTarget::Isp),
             ],
             &inventory("rule", all_upstreams()),
@@ -719,9 +717,7 @@ mod tests {
 
         assert_eq!(
             yaml,
-            "- DOMAIN-SUFFIX,openai.com,ACTUAL-ISP\n\
-             - DOMAIN-SUFFIX,chatgpt.com,ACTUAL-ISP\n\
-             - DOMAIN-SUFFIX,oaiusercontent.com,ACTUAL-ISP\n\
+            "- DOMAIN-SUFFIX,midjourney.com,ACTUAL-ISP\n\
              - DOMAIN-SUFFIX,example.com,ACTUAL-ISP\n"
         );
         assert!(yaml.ends_with('\n'));

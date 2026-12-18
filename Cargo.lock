@@ -1490,14 +1490,17 @@ name = "mihomo-tray"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "eframe",
+ "httparse",
  "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",
  "serde_json",
  "serde_yaml",
+ "tokio",
  "tray-icon",
  "url",
  "windows-sys 0.61.2",
@@ -2664,6 +2667,7 @@ version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",
