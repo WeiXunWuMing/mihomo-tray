@@ -1,0 +1,67 @@
+name: Windows checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: 0
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc.exe -ErrorAction SilentlyContinue)) {
+            choco install mingw --yes --no-progress
+            $mingwBin = "C:\ProgramData\chocolatey\lib\mingw\tools\install\mingw64\bin"
+            if (-not (Test-Path -PathType Leaf (Join-Path $mingwBin "gcc.exe"))) {
+              throw "MinGW-w64 gcc.exe was not found in $mingwBin"
+            }
+            $mingwBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          gcc --version
+
+      - name: Install the project GNU Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component rustfmt --component clippy --no-self-update
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check all targets with GUI
+        run: cargo check --locked --features gui --all-targets
+
+      - name: Check all targets without GUI
+        run: cargo check --locked --all-targets
+
+      - name: Lint all targets with GUI
+        run: cargo clippy --locked --features gui --all-targets -- -D warnings
+
+      - name: Lint all targets without GUI
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test all targets with GUI
+        run: cargo test --locked --features gui --all-targets
+
+      - name: Test all targets without GUI
+        run: cargo test --locked --all-targets
+
+      - name: Build release binaries
+        run: cargo build --locked --release --features gui --bins
