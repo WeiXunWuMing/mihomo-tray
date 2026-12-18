@@ -1,0 +1,8 @@
+/target/
+/dist/
+*.log
+*.tmp
+*.pending
+.vscode/
+.idea/
+.DS_Store

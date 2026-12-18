@@ -1,0 +1,314 @@
+use crate::endpoint::Endpoint;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Listener {
+    pub address: String,
+    pub port: u16,
+    pub pid: u32,
+    pub process: Option<String>,
+    pub executable: Option<String>,
+    pub proxy_process: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+struct Tcp4Row {
+    state: u32,
+    local_addr: u32,
+    local_port: u32,
+    #[allow(dead_code)]
+    remote_addr: u32,
+    #[allow(dead_code)]
+    remote_port: u32,
+    pid: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+struct Tcp6Row {
+    local_addr: [u8; 16],
+    #[allow(dead_code)]
+    local_scope_id: u32,
+    local_port: u32,
+    #[allow(dead_code)]
+    remote_addr: [u8; 16],
+    #[allow(dead_code)]
+    remote_scope_id: u32,
+    #[allow(dead_code)]
+    remote_port: u32,
+    state: u32,
+    pid: u32,
+}
+
+const MIB_TCP_STATE_LISTEN: u32 = 2;
+const TCP_TABLE_OWNER_PID_LISTENER: i32 = 3;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const AF_INET: u32 = 2;
+const AF_INET6: u32 = 23;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+pub fn is_proxy_process(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "mihomo", "clash", "sing-box", "singbox", "v2ray", "xray", "hiddify", "wmsxwd", "verge",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
+}
+
+fn process_details(pid: u32) -> (Option<String>, Option<String>) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW};
+
+        if pid == 0 {
+            return (None, None);
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return (None, None);
+            }
+            let mut size = 32768u32;
+            let mut buffer = vec![0u16; size as usize];
+            let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
+            let _ = CloseHandle(handle);
+            if ok == 0 {
+                return (None, None);
+            }
+            let path = String::from_utf16_lossy(&buffer[..size as usize]);
+            let name = Path::new(&path)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .map(str::to_owned);
+            (name, Some(path))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        (None, None)
+    }
+}
+
+#[cfg(windows)]
+fn read_table(address_family: u32) -> anyhow::Result<Vec<u8>> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedTcpTable;
+
+    let mut size = 0u32;
+    let result = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            address_family,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if result != ERROR_INSUFFICIENT_BUFFER {
+        anyhow::bail!("GetExtendedTcpTable 第一次调用失败：{result}");
+    }
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut buffer = vec![0u8; size as usize];
+    let result = unsafe {
+        GetExtendedTcpTable(
+            buffer.as_mut_ptr() as *mut c_void,
+            &mut size,
+            0,
+            address_family,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if result != 0 {
+        anyhow::bail!("GetExtendedTcpTable 失败：{result}");
+    }
+    buffer.truncate(size as usize);
+    Ok(buffer)
+}
+
+fn network_port(value: u32) -> u16 {
+    u16::from_be(value as u16)
+}
+
+#[cfg(windows)]
+fn listeners_for_family(
+    address_family: u32,
+    process_cache: &mut HashMap<u32, (Option<String>, Option<String>)>,
+) -> anyhow::Result<Vec<Listener>> {
+    let buffer = read_table(address_family)?;
+    if buffer.len() < 4 {
+        return Ok(Vec::new());
+    }
+    let count = u32::from_ne_bytes(buffer[..4].try_into().unwrap()) as usize;
+    let mut listeners = Vec::new();
+
+    if address_family == AF_INET {
+        let row_size = std::mem::size_of::<Tcp4Row>();
+        for index in 0..count {
+            let offset = 4 + index * row_size;
+            let Some(bytes) = buffer.get(offset..offset + row_size) else {
+                break;
+            };
+            let row = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const Tcp4Row) };
+            if row.state != MIB_TCP_STATE_LISTEN {
+                continue;
+            }
+            let address = Ipv4Addr::from(row.local_addr.to_ne_bytes());
+            let (process, executable) = process_cache
+                .entry(row.pid)
+                .or_insert_with(|| process_details(row.pid))
+                .clone();
+            listeners.push(Listener {
+                address: address.to_string(),
+                port: network_port(row.local_port),
+                pid: row.pid,
+                proxy_process: process.as_deref().is_some_and(is_proxy_process),
+                process,
+                executable,
+            });
+        }
+    } else {
+        let row_size = std::mem::size_of::<Tcp6Row>();
+        for index in 0..count {
+            let offset = 4 + index * row_size;
+            let Some(bytes) = buffer.get(offset..offset + row_size) else {
+                break;
+            };
+            let row = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const Tcp6Row) };
+            if row.state != MIB_TCP_STATE_LISTEN {
+                continue;
+            }
+            let address = Ipv6Addr::from(row.local_addr);
+            let (process, executable) = process_cache
+                .entry(row.pid)
+                .or_insert_with(|| process_details(row.pid))
+                .clone();
+            listeners.push(Listener {
+                address: address.to_string(),
+                port: network_port(row.local_port),
+                pid: row.pid,
+                proxy_process: process.as_deref().is_some_and(is_proxy_process),
+                process,
+                executable,
+            });
+        }
+    }
+    Ok(listeners)
+}
+
+pub fn scan_listeners() -> anyhow::Result<Vec<Listener>> {
+    #[cfg(windows)]
+    {
+        let mut listeners = Vec::new();
+        let mut process_cache = HashMap::new();
+        listeners.extend(listeners_for_family(AF_INET, &mut process_cache)?);
+        listeners.extend(listeners_for_family(AF_INET6, &mut process_cache)?);
+        listeners.sort_by(|a, b| {
+            a.port
+                .cmp(&b.port)
+                .then_with(|| a.address.cmp(&b.address))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        Ok(listeners)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+pub fn listener_endpoints(listeners: &[Listener]) -> Vec<Endpoint> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut endpoints = Vec::new();
+    for listener in listeners.iter().filter(|item| item.proxy_process) {
+        let address: IpAddr = match listener.address.parse() {
+            Ok(address) => address,
+            Err(_) => continue,
+        };
+        // A wildcard listener is reachable through loopback. Preserve the family
+        // while giving discovery a concrete local address it can probe.
+        let address = match address {
+            IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            address => address,
+        };
+        let endpoint = Endpoint::new(address.to_string(), listener.port);
+        if seen.insert(endpoint.clone()) {
+            endpoints.push(endpoint);
+        }
+    }
+    endpoints
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_known_proxy_processes() {
+        assert!(is_proxy_process("mihomo.exe"));
+        assert!(is_proxy_process("clash-verge.exe"));
+        assert!(is_proxy_process("sing-box.exe"));
+        assert!(is_proxy_process("wmsxwd.exe"));
+        assert!(!is_proxy_process("chrome.exe"));
+    }
+
+    #[test]
+    fn wildcard_listeners_become_family_preserving_loopback_candidates() {
+        let listeners = vec![
+            Listener {
+                address: "0.0.0.0".to_owned(),
+                port: 7890,
+                pid: 1,
+                process: Some("mihomo.exe".to_owned()),
+                executable: None,
+                proxy_process: true,
+            },
+            Listener {
+                address: "::".to_owned(),
+                port: 7891,
+                pid: 1,
+                process: Some("mihomo.exe".to_owned()),
+                executable: None,
+                proxy_process: true,
+            },
+            Listener {
+                address: "192.168.1.10".to_owned(),
+                port: 7892,
+                pid: 1,
+                process: Some("mihomo.exe".to_owned()),
+                executable: None,
+                proxy_process: false,
+            },
+        ];
+
+        assert_eq!(
+            listener_endpoints(&listeners),
+            vec![Endpoint::local(7890), Endpoint::new("::1", 7891)]
+        );
+    }
+
+    #[test]
+    fn tcp_tables_use_windows_row_layouts() {
+        assert_eq!(std::mem::size_of::<Tcp4Row>(), 24);
+        assert_eq!(std::mem::size_of::<Tcp6Row>(), 56);
+        assert_eq!(std::mem::offset_of!(Tcp6Row, state), 48);
+        assert_eq!(std::mem::offset_of!(Tcp6Row, pid), 52);
+    }
+
+    #[test]
+    fn converts_network_byte_order_port() {
+        assert_eq!(network_port(0x0000d31e), 7891);
+    }
+}

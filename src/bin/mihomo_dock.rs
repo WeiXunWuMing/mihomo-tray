@@ -1,0 +1,22 @@
+//! Native tray entry point.
+
+use anyhow::Result;
+use clap::Parser;
+
+#[derive(Debug, Parser)]
+#[command(name = "mihomo-dock", version, about = "Mihomo 原生托盘控制台")]
+struct Args {
+    /// 启动后隐藏窗口，只保留托盘图标
+    #[arg(long)]
+    minimized: bool,
+}
+
+fn main() -> Result<()> {
+    mihomo_tray::panic_output::install();
+    let args = Args::parse();
+    if let Err(error) = mihomo_tray::gui::run(args.minimized) {
+        eprintln!("Mihomo Dock 启动失败：{error:#}");
+        std::process::exit(1);
+    }
+    Ok(())
+}

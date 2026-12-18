@@ -1,0 +1,66 @@
+[package]
+name = "mihomo-tray"
+version = "0.1.0"
+edition = "2021"
+description = "轻量 Windows Mihomo 托盘与代理控制台"
+authors = ["Mihomo Tray contributors"]
+license = "MIT"
+readme = "README.md"
+rust-version = "1.95"
+default-run = "mihomo-tray"
+
+[lib]
+name = "mihomo_tray"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mihomo-tray"
+path = "src/main.rs"
+
+[[bin]]
+name = "mihomo-dock"
+path = "src/bin/mihomo_dock.rs"
+required-features = ["gui"]
+
+[features]
+default = []
+gui = ["dep:eframe", "dep:tray-icon", "dep:raw-window-handle", "dep:rfd"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "glow", "system_fonts", "clipboard", "experimental"], optional = true }
+raw-window-handle = { version = "0.6", features = ["std"], optional = true }
+rfd = { version = "0.15", default-features = false, optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+tray-icon = { version = "=0.28.0", default-features = false, optional = true }
+url = "2.5"
+winreg = "0.52"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Graphics_Gdi",
+] }
+
+[patch.crates-io]
+# tray-icon 0.28.0 omits NIF_GUID from NIM_MODIFY tooltip updates. Keep this
+# vendored patch until the upstream fix is published and verified.
+tray-icon = { path = "vendor/tray-icon-0.28.0" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
