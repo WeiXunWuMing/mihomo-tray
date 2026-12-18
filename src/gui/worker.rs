@@ -552,7 +552,7 @@ fn run(
 
         if kind == PollKind::Discovery {
             match discovery::discover_with_cancellation(settings.config_path(), Some(&stopped)) {
-                Ok(report) => {
+                Ok(mut report) => {
                     if stopped.load(Ordering::Acquire) {
                         break;
                     }
@@ -580,6 +580,7 @@ fn run(
                         update.traffic = Some(TrafficRates::default());
                         update.traffic_points = Some(traffic.points().collect());
                     }
+                    super::ai::geosite::load(&mut report);
                     update.discovery = Some(report);
                 }
                 Err(error) => {
@@ -853,7 +854,24 @@ fn poll_api(
     if let Some(version) = version {
         snapshot.version = version.version.unwrap_or_else(|| "未知".to_owned());
     }
+    let mut runtime_routing = crate::routing::RuntimeRoutingSnapshot {
+        controller: Some(client.controller().clone()),
+        ..Default::default()
+    };
     if let Some(configs) = configs {
+        for (key, name) in [
+            ("mixed-port", "DEFAULT-MIXED"),
+            ("port", "DEFAULT-HTTP"),
+            ("socks-port", "DEFAULT-SOCKS"),
+        ] {
+            if let Some(port) = configs[key]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0)
+            {
+                runtime_routing.inbounds.insert(port, name);
+            }
+        }
         snapshot.mode = configs
             .get("mode")
             .and_then(Value::as_str)
@@ -865,7 +883,6 @@ fn poll_api(
             .and_then(Value::as_bool)
             .unwrap_or(false);
     }
-    let mut runtime_routing = crate::routing::RuntimeRoutingSnapshot::default();
     if let Some(proxies) = proxies.as_ref() {
         runtime_routing.definitions = crate::routing::definitions_from_proxies(proxies);
         runtime_routing.proxies_available = proxies
@@ -966,6 +983,44 @@ fn poll_wait(
         .map_or(MAX_WAIT, |deadline| {
             deadline.saturating_duration_since(now).min(MAX_WAIT)
         })
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Read-only check for an explicitly supplied local Mihomo profile; no relay or proxy changes"]
+fn inspect_local_policy() {
+    use super::ai::{geosite, relay::Vpn, system};
+    let path = std::env::var_os("DOCK_CHECK_PROFILE").expect("profile path");
+    let mut report = discovery::discover(Some(path.into())).unwrap();
+    geosite::load(&mut report);
+    let client = discovery::client_for_report(&report).unwrap();
+    let snapshot = poll_api(
+        &client,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(8),
+        false,
+        None,
+    )
+    .unwrap();
+    let vpn = Vpn::discover(&report, snapshot.routing.as_ref()).unwrap();
+    assert!(vpn.controller.is_some());
+    system::script(&system::read().unwrap(), vpn.address).unwrap();
+    println!(
+        "PAC eligible. Local categories: {}",
+        report.config_routing.sites.len()
+    );
+    for host in [
+        "chatgpt.com",
+        "api.openai.com",
+        "claude.ai",
+        "gemini.google.com",
+        "aistudio.google.com",
+        "cursor.com",
+        "grok.com",
+        "www.baidu.com",
+    ] {
+        println!("{host} {:?}", vpn.rules.lookup(host, 443));
+    }
 }
 
 #[cfg(test)]

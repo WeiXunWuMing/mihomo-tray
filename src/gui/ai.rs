@@ -1,6 +1,9 @@
 //! AI routing is live only for applications connected to the Dock entry.
 mod config;
-mod relay;
+pub(crate) mod geosite;
+mod policy;
+pub(super) mod relay;
+pub(super) mod system;
 
 use super::design;
 use super::worker::AppData;
@@ -10,6 +13,7 @@ use anyhow::{ensure, Context, Result};
 use config::{Profile, Routes, LINES};
 use eframe::egui::{self, Button, RichText, TextEdit, Ui};
 use relay::{Relay, Vpn, ENTRY};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -26,11 +30,16 @@ struct Card {
 
 #[derive(Default)]
 pub struct Page {
+    verification: Arc<AtomicBool>,
     saved: Arc<Routes>,
     cards: [Card; 2],
     load_error: Option<String>,
     bind_error: Option<String>,
     vpn: Option<Vpn>,
+    last_linked: Option<std::net::SocketAddr>,
+    session: Option<system::Session>,
+    system_note: Option<String>,
+    confirming: bool,
     relay: Option<Relay>,
     runtime: Option<Runtime>,
     pub advanced: bool,
@@ -39,6 +48,9 @@ pub struct Page {
 impl Page {
     pub fn load() -> Self {
         let mut page = Self::default();
+        if let Err(e) = system::recover() {
+            page.system_note = Some(format!("恢复系统代理失败：{e}"));
+        }
         match Routes::load() {
             Ok(routes) => {
                 for (card, line) in page.cards.iter_mut().zip(LINES) {
@@ -55,10 +67,34 @@ impl Page {
     pub fn discover(
         &mut self,
         report: Option<&crate::discovery::DiscoveryReport>,
-        inventory: &crate::routing::RoutingInventory,
+        runtime: Option<&crate::routing::RuntimeRoutingSnapshot>,
     ) {
-        let vpn = report.and_then(|r| Vpn::discover(r, inventory));
+        let vpn = report.and_then(|r| Vpn::discover(r, runtime)).filter(|v| {
+            // Loss of a controller must not silently downgrade an existing entry to manual routing.
+            v.controller.is_some() || self.last_linked != Some(v.address)
+        });
+        if let Some(v) = vpn.as_ref().filter(|v| v.controller.is_some()) {
+            self.last_linked = Some(v.address);
+        }
+        if let Some(session) = &self.session {
+            let valid = self.relay.as_ref().is_some_and(Relay::running)
+                && vpn
+                    .as_ref()
+                    .is_some_and(|v| session.current(v).unwrap_or(false));
+            if !valid {
+                self.system_note = Some(match self.disconnect() {
+                    Ok(()) => "代理、规则或系统设置变化，已停止系统接入。".into(),
+                    Err(e) => format!("无法恢复系统代理：{e}"),
+                });
+            }
+        }
         if self.vpn != vpn {
+            if self.vpn.as_ref().and_then(|v| v.controller.as_ref())
+                != vpn.as_ref().and_then(|v| v.controller.as_ref())
+            {
+                self.verification.store(false, Ordering::Release);
+            }
+            self.confirming = false;
             self.vpn = vpn;
             for card in &mut self.cards {
                 card.test = None;
@@ -85,7 +121,11 @@ impl Page {
         } else {
             let routes = self.saved.clone();
             let vpn = self.vpn.clone();
-            match self.runtime().and_then(|rt| Relay::start(rt, routes, vpn)) {
+            let consent = self.verification.clone();
+            match self
+                .runtime()
+                .and_then(|rt| Relay::start(rt, routes, vpn, consent))
+            {
                 Ok(relay) => self.relay = Some(relay),
                 Err(e) => self.bind_error = Some(e.to_string()),
             }
@@ -94,6 +134,9 @@ impl Page {
 
     fn commit(&mut self, routes: Routes) -> Result<()> {
         ensure!(self.load_error.is_none(), "配置读取失败，已阻止覆盖");
+        if routes.profiles.is_empty() {
+            self.disconnect()?;
+        }
         routes.save().context("保存失败，原有分流未改变")?;
         self.saved = Arc::new(routes);
         self.sync_relay();
@@ -108,8 +151,9 @@ impl Page {
             .clone()
             .context("未发现可用的本机 VPN 代理，请先连接 VPN")?;
         let (tx, rx) = oneshot::channel();
+        let consent = self.verification.clone();
         self.runtime()?.spawn(async move {
-            let result = vpn.test(&profile).await;
+            let result = vpn.test(&profile, &consent).await;
             if tx.send(result).is_ok() {
                 ctx.request_repaint();
             }
@@ -129,10 +173,20 @@ impl Page {
                     format!("● {protocol}  {}", vpn.address),
                 )
                 .on_hover_text("已检测到本机代理入口，未核验公网出口。");
+                if vpn.controller.is_some() {
+                    let mut allowed = self.verification.load(Ordering::Acquire);
+                    if ui.checkbox(&mut allowed,"允许读连接表核验二跳")
+                        .on_hover_text("仅本次运行。二级代理地址的选路不明时，读取 Mihomo 连接表核对当前隧道，不保存记录。未核实前不发送代理认证信息。")
+                        .changed() {
+                        self.verification.store(allowed,Ordering::Release);
+                    }
+                } else {
+                    ui.weak("无法读取规则 · 手动模式");
+                }
                 if let Some(api) = data
                     .api
                     .as_ref()
-                    .filter(|api| vpn.controller_linked && api.error.is_none())
+                    .filter(|api| vpn.controller.is_some() && api.error.is_none())
                 {
                     ui.weak(super::app::mode_label(&api.mode));
                     if let Some(node) = api.current_node() {
@@ -180,7 +234,7 @@ impl Page {
             }
         });
         ui.add_space(4.0);
-        let height = (ui.available_height() - 168.0).max(80.0);
+        let height = (ui.available_height() - 194.0).max(80.0);
         design::card_frame(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -239,7 +293,25 @@ impl Page {
                                 ui.label(design::emphasis(service.label, 13.0))
                                     .on_hover_ui(|ui| {
                                         ui.label(service.note);
-                                        ui.weak(service.domains.join(" · "));
+                                        for domain in service.domains {
+                                            let status = match self
+                                                .vpn
+                                                .as_ref()
+                                                .and_then(|v| v.rules.lookup(domain, 443))
+                                            {
+                                                Some(crate::routing::RuleDisposition::Direct) => {
+                                                    "本机直连"
+                                                }
+                                                Some(crate::routing::RuleDisposition::Reject) => {
+                                                    "本机拒绝"
+                                                }
+                                                Some(crate::routing::RuleDisposition::Proxy) => {
+                                                    "本机代理"
+                                                }
+                                                None => "未判定",
+                                            };
+                                            ui.weak(format!("{domain}  ·  {status}"));
+                                        }
                                     });
                                 right(ui, |ui| {
                                     ui.add_space(8.0);
@@ -478,6 +550,30 @@ impl Page {
         None
     }
 
+    pub fn disconnect(&mut self) -> Result<()> {
+        if let Some(session) = &self.session {
+            session.restore()?;
+        }
+        self.session = None;
+        self.confirming = false;
+        Ok(())
+    }
+
+    fn connect_system(&mut self) -> Result<String> {
+        self.confirming = false;
+        self.system_note = None;
+        ensure!(
+            self.relay.as_ref().is_some_and(Relay::running),
+            "请先保存一条代理"
+        );
+        let vpn = self.vpn.as_ref().context("未检测到本机代理")?;
+        self.session = Some(system::Session::start(
+            self.runtime.as_ref().context("转发未启动")?,
+            vpn,
+        )?);
+        Ok("已开启系统接入，支持系统自动配置的应用将在新连接使用分流".into())
+    }
+
     fn status(&mut self, ui: &mut Ui) -> Option<Result<String>> {
         let mut message = None;
         let running = self.relay.as_ref().is_some_and(Relay::running);
@@ -489,6 +585,37 @@ impl Page {
                 ui.weak("保存代理后启用");
             }
             right(ui, |ui| {
+                if self.session.is_some() {
+                    if ui.button("关闭系统接入").clicked() {
+                        message = Some(self.disconnect().map(|_| "已关闭系统接入".to_owned()));
+                    }
+                } else if running {
+                    let ready = self
+                        .vpn
+                        .as_ref()
+                        .is_some_and(|v| v.controller.is_some() && !v.socks5 && v.rules.known());
+                    if self.confirming {
+                        if ui.button("取消").clicked() {
+                            self.confirming = false;
+                        }
+                        if ui
+                            .add_enabled(ready, Button::new("确认开启").selected(true))
+                            .clicked()
+                        {
+                            message = Some(self.connect_system());
+                        }
+                    } else if ui
+                        .add_enabled(ready, Button::new("系统接入"))
+                        .on_disabled_hover_text(
+                            "需要已开启的本机 HTTP 代理，且能读取同一 Mihomo 的有效规则",
+                        )
+                        .on_hover_text("让支持 Windows 自动代理脚本的应用自动使用 AI 分流")
+                        .clicked()
+                    {
+                        self.confirming = true;
+                        self.system_note = None;
+                    }
+                }
                 if running {
                     if ui
                         .add_enabled(
@@ -517,8 +644,15 @@ impl Page {
                 }
             });
         });
+        if self.confirming {
+            ui.label("本次运行临时启用 Windows 代理脚本并暂停自动检测，退出时还原。仅接入 AI 的 HTTPS 连接。");
+        } else if let Some(note) = &self.system_note {
+            ui.colored_label(ui.visuals().error_fg_color, note);
+        } else if self.session.is_some() {
+            ui.weak("系统接入中 · 仅限支持 PAC 的应用 · 未判定的目标交回本机代理");
+        }
         if self.saved.default.is_none() {
-            ui.weak("仅对分流窗口和手动接入的应用生效。其他应用保持原样。");
+            ui.weak("保存后可选系统接入或独立窗口。默认保持原有系统设置。");
         } else if !running {
             ui.colored_label(
                 ui.visuals().error_fg_color,
@@ -532,6 +666,8 @@ impl Page {
                 if let Some(hit) = hit {
                     let via = if hit.download {
                         "下载"
+                    } else if hit.unresolved {
+                        "规则未判定，沿用原线路"
                     } else if hit.target == Target::LocalDefault {
                         "原线路"
                     } else {
@@ -557,8 +693,10 @@ impl Page {
                         }
                         ui.weak(format!("{} 秒前", hit.when.elapsed().as_secs()));
                     });
-                } else {
-                    ui.weak("等待 AI 连接。请使用分流窗口，或将入口填入应用的 HTTPS 代理。");
+                } else if self.session.is_some() {
+                    ui.weak("等待 AI 连接。已建立的连接可能需要重新打开。");
+                } else if !self.confirming {
+                    ui.weak("等待 AI 连接。可开启系统接入、使用分流窗口或复制入口。");
                 }
             });
         }

@@ -701,8 +701,10 @@ impl DockApp {
             .discovery
             .as_ref()
             .and_then(|report| report.config_error.clone());
-        self.ai
-            .discover(self.data.discovery.as_ref(), &self.routing_inventory);
+        self.ai.discover(
+            self.data.discovery.as_ref(),
+            self.data.api.as_ref().and_then(|api| api.routing.as_ref()),
+        );
     }
 
     /// Reconcile a settings file changed outside this process. The file is the
@@ -1063,7 +1065,7 @@ impl DockApp {
                 .as_ref()
                 .map(|report| report.system_proxy.status_label())
                 .unwrap_or("正在读取");
-            property_row(ui, "系统代理（只读）", system);
+            property_row(ui, "系统代理", system);
             let controller = self
                 .data
                 .discovery
@@ -1073,7 +1075,7 @@ impl DockApp {
                 .unwrap_or_else(|| "未发现".to_owned());
             property_row(ui, "控制器", &controller);
             ui.label(
-                RichText::new("当前版本仅观察，不修改系统代理或 TUN。")
+                RichText::new("系统接入可在 AI 分流页开启。不会修改 TUN。")
                     .weak()
                     .small(),
             );
@@ -1720,6 +1722,12 @@ fn slider_row(
 
 impl DockApp {
     fn finish_quit(&mut self, ctx: &egui::Context) -> bool {
+        if let Err(error) = self.ai.disconnect() {
+            self.should_quit = false;
+            self.show_routing(ctx);
+            self.set_notice(format!("系统代理未恢复，请重试关闭系统接入：{error}"), true);
+            return false;
+        }
         // Publish shutdown while the old wake consumer is still armed. A
         // concurrent launch either waits for the handoff or leaves its show event
         // signaled for the replacement primary; no wake is reset and discarded.

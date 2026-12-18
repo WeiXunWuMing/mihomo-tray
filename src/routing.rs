@@ -12,6 +12,7 @@ use crate::system_proxy::SystemProxy;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const VISIBILITY_LIMIT: &str = "只能读取本地 Mihomo 配置、Windows 系统代理绕过项和控制器返回的规则/连接；看不到其他 VPN 的内部路由，也看不到未进入 Mihomo 的直连流量。";
 pub const NAME_HINT_NOTICE: &str = "Mihomo 没有 ISP/住宅代理标记。当前仅按名称提示候选；是否确实为 ISP 或住宅出口仍须由你确认，未执行测速或外部 IP 查询。";
@@ -38,6 +39,8 @@ pub struct RuleEntry {
 
 impl RuleEntry {
     pub fn from_config(rule: &str) -> Option<Self> {
+        let rule = rule.trim();
+        let rule = rule.strip_suffix(",no-resolve").unwrap_or(rule);
         let (kind, rest) = rule.split_once(',')?;
         let kind = kind.trim();
         let rest = rest.trim();
@@ -205,6 +208,14 @@ pub struct UnavailableUpstream {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConfigRoutingSnapshot {
+    #[serde(skip)]
+    pub site_names: BTreeMap<usize, String>,
+    #[cfg(all(windows, feature = "gui"))]
+    #[serde(skip)]
+    pub(crate) sites: BTreeMap<String, Arc<crate::gui::GeoSite>>,
+    /// /rules omits no-resolve. Only trust hints at the same index with the same rule.
+    #[serde(skip)]
+    pub no_resolve: BTreeMap<usize, RuleEntry>,
     pub mode: String,
     /// Local proxy/listener endpoints declared by this configuration. They link
     /// an observed endpoint to the controller without guessing by name. Wildcard
@@ -229,6 +240,11 @@ pub struct ConfigRoutingSnapshot {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RoutingRulesSnapshot {
+    #[serde(skip)]
+    pub site_sizes: BTreeMap<usize, usize>,
+    /// In-memory active rules, independent of the diagnostics sample limit.
+    #[serde(skip)]
+    pub active: Arc<[(usize, RuleEntry)]>,
     pub available: bool,
     pub rules: Vec<RuleEntry>,
     /// The last explicit `Match` target in the complete controller response.
@@ -249,10 +265,15 @@ impl RoutingRulesSnapshot {
             };
         };
         let mut parsed = Vec::new();
+        let mut active = Vec::new();
+        let mut site_sizes = BTreeMap::new();
         let mut invalid = 0;
         let mut default_outbound = None;
         let mut rule_summary = RuleSummary::default();
-        for rule in rules {
+        for (index, rule) in rules.iter().enumerate() {
+            if rule.pointer("/extra/disabled").and_then(|v| v.as_bool()) == Some(true) {
+                continue;
+            }
             let Some(kind) = rule.get("type").and_then(serde_json::Value::as_str) else {
                 invalid += 1;
                 continue;
@@ -278,15 +299,23 @@ impl RoutingRulesSnapshot {
                 continue;
             }
             let parsed_rule = RuleEntry::from_parts(kind.to_owned(), payload, target);
+            if kind.eq_ignore_ascii_case("geosite") {
+                if let Some(size) = rule["size"].as_u64() {
+                    site_sizes.insert(index, size as usize);
+                }
+            }
             if kind.eq_ignore_ascii_case("Match") {
                 default_outbound = Some(parsed_rule.target.clone());
             }
             rule_summary.record(&parsed_rule);
             if parsed.len() < MAX_RULES {
-                parsed.push(parsed_rule);
+                parsed.push(parsed_rule.clone());
             }
+            active.push((index, parsed_rule));
         }
         Self {
+            active: active.into(),
+            site_sizes,
             available: true,
             total_rules: rules.len(),
             rules: parsed,
@@ -439,6 +468,10 @@ pub struct ConnectionSummary {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RuntimeRoutingSnapshot {
+    #[serde(skip)]
+    pub controller: Option<Endpoint>,
+    #[serde(skip)]
+    pub inbounds: BTreeMap<u16, &'static str>,
     pub definitions: Vec<UpstreamDefinition>,
     pub rules: RoutingRulesSnapshot,
     pub connections: Vec<ConnectionRoute>,
@@ -1003,7 +1036,7 @@ pub fn config_snapshot(config: &MihomoConfig) -> ConfigRoutingSnapshot {
         });
     }
     snapshot.total_rules = config.routing.rules.len();
-    for entry in &config.routing.rules {
+    for (index, entry) in config.routing.rules.iter().enumerate() {
         let Some(rule) = entry.0.as_deref().and_then(RuleEntry::from_config) else {
             snapshot.invalid_entries += 1;
             continue;
@@ -1012,6 +1045,18 @@ pub fn config_snapshot(config: &MihomoConfig) -> ConfigRoutingSnapshot {
             snapshot.default_outbound = Some(rule.target.clone());
         }
         snapshot.rule_summary.record(&rule);
+        if rule.kind.eq_ignore_ascii_case("geosite") {
+            snapshot
+                .site_names
+                .insert(index, rule.payload.to_ascii_lowercase());
+        }
+        if entry
+            .0
+            .as_deref()
+            .is_some_and(|s| s.trim().ends_with(",no-resolve"))
+        {
+            snapshot.no_resolve.insert(index, rule.clone());
+        }
         if snapshot.rules.len() < MAX_RULES {
             snapshot.rules.push(rule);
         }

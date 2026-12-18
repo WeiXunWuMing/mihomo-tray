@@ -4,6 +4,14 @@
 
 本记录区分**已通过的源码与构建检查**和**尚未执行的真实 GUI 运行验收**。源码通过测试不代表当前发布构建已经完成运行验收；旧版运行结果也不能替代新版验收。
 
+## Windows 系统接入与分流继承（2026-12-18）
+
+- 使用 `cargo build --locked --release --features gui --bins` 构建。独立文件 `Mihomo-Dock.exe` 与构建产物的 SHA-256 一致，为 `4a71923d9f99b2f9f6728b7d0e16f3936e52e7cd1ca3f58d90180648ee9170df`，共 6,708,224 字节。
+- 格式、两种构建的全目标检查和严格 Clippy 通过。无图形界面时通过 143 项测试，启用图形界面时通过 250 项，另有两项依赖环境的测试单独运行并通过。
+- 只读检查本机 Mihomo 的运行规则和本地分类数据。系统代理符合接入条件，ChatGPT、OpenAI API、Claude、Gemini、AI Studio、Cursor 与 Grok 的七个测试域名均推断为代理。未请求用户连接表。
+- 使用 Windows WinHTTP 在本地执行生成的 PAC，检查 AI、下载、绕过、端口等分支。使用模拟代理验证二跳身份核验与认证阻断，测试控制器失联后不降级为手动选路。恢复辅助进程在隔离目录中随管道关闭正常退出。
+- 没有替用户切换 Windows 系统设置，没有修改 VPN 配置。真实桌面接入、异常退出后的系统设置恢复、真实二级代理与公网出口尚待实测。
+
 ## 本机代理检测与 AI 分流（2026-12-18 晚）
 
 - 独立目录 `E:\codex-workspaces\mihomo-tray\target-ai\release`，本次图形版构建命令为 `cargo build --locked --release --features gui --bin mihomo-dock`。命令行工具沿用上次构建。

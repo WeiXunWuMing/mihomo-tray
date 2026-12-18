@@ -1,14 +1,18 @@
 //! Loopback HTTPS CONNECT relay. Only the local VPN listener is dialled directly.
 use super::config::{Profile, Routes};
+use super::policy::Policy;
 use crate::discovery::DiscoveryReport;
 use crate::endpoint::{listen_address_matches, Endpoint, ProxyProtocol};
 use crate::overlay::OverlayTarget as Target;
 use crate::presets::{find_service, is_download, normalized_domain};
-use crate::routing::{ControllerProcessLink, RoutingInventory, RuleDisposition, RuleEntry};
+use crate::routing::{ControllerProcessLink, RuleDisposition, RuntimeRoutingSnapshot};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -24,12 +28,16 @@ type Tunnel = BufReader<TcpStream>;
 pub struct Vpn {
     pub address: SocketAddr,
     pub socks5: bool,
-    pub controller_linked: bool,
-    rules: Arc<[RuleEntry]>,
+    pub(in crate::gui) controller: Option<crate::discovery::ControllerInfo>,
+    exits: Arc<[String]>,
+    pub rules: Policy,
 }
 
 impl Vpn {
-    pub fn discover(report: &DiscoveryReport, inventory: &RoutingInventory) -> Option<Self> {
+    pub fn discover(
+        report: &DiscoveryReport,
+        runtime: Option<&RuntimeRoutingSnapshot>,
+    ) -> Option<Self> {
         let endpoint = report.selected_proxy.as_ref()?;
         let listener = report.selected_listener()?;
         let address = if endpoint.host.eq_ignore_ascii_case("localhost") {
@@ -53,7 +61,6 @@ impl Vpn {
                     && listen_address_matches(&l.address, endpoint)
                     && l.pid != listener.pid
             })
-            || inventory.mode.eq_ignore_ascii_case("direct")
         {
             return None;
         }
@@ -78,73 +85,104 @@ impl Vpn {
             ProxyProtocol::Socks5 | ProxyProtocol::Socks5h => true,
             ProxyProtocol::Https => return None,
         };
-        let mut rules = Vec::new();
-        if linked && inventory.mode.eq_ignore_ascii_case("global") {
-            if disposition(inventory, "GLOBAL") != RuleDisposition::Proxy {
+        let mut rules = Policy::default();
+        if linked {
+            let runtime = runtime.filter(|r| {
+                r.controller.as_ref() == report.primary_controller().map(|c| &c.endpoint)
+            })?;
+            if runtime.mode.eq_ignore_ascii_case("direct") {
                 return None;
             }
-        } else if linked && inventory.mode.eq_ignore_ascii_case("rule") {
-            // shortcut: stop at opaque rules until the core exposes a per-host route lookup.
-            for rule in &inventory.rules {
-                let kind = rule.kind.to_ascii_lowercase().replace('-', "");
-                if !matches!(
-                    kind.as_str(),
-                    "domain" | "domainsuffix" | "domainkeyword" | "match"
-                ) {
-                    break;
-                }
-                let terminal = kind == "match";
-                rules.push(RuleEntry {
-                    kind,
-                    payload: rule.payload.to_ascii_lowercase(),
-                    target: String::new(),
-                    disposition: disposition(inventory, &rule.target),
-                });
-                if terminal {
-                    break;
-                }
+            rules = Policy::compile(report, runtime, address.port());
+            if runtime.mode.eq_ignore_ascii_case("global")
+                && rules.lookup("", 443) != Some(RuleDisposition::Proxy)
+            {
+                return None;
             }
         }
         Some(Self {
             address,
             socks5,
-            controller_linked: linked,
-            rules: rules.into(),
+            controller: report.primary_controller().filter(|_| linked).cloned(),
+            exits: runtime
+                .into_iter()
+                .flat_map(|r| &r.definitions)
+                .filter(|d| !d.disabled && !d.is_group && super::policy::is_proxy(&d.kind))
+                .map(|d| d.name.clone())
+                .collect(),
+            rules,
         })
     }
 
     fn policy(&self, host: &str) -> Option<RuleDisposition> {
-        if self.rules.is_empty() {
-            return None;
-        }
-        let host = host.to_ascii_lowercase();
-        self.rules
-            .iter()
-            .find(|r| match r.kind.as_str() {
-                "domain" => host == r.payload,
-                "domainsuffix" => crate::presets::matches_domain_suffix(&host, &r.payload),
-                "domainkeyword" => host.contains(&r.payload),
-                "match" => true,
-                _ => false,
-            })
-            .map(|r| r.disposition)
+        self.rules.lookup(host, 443)
+    }
+
+    async fn verify_route(
+        &self,
+        source: SocketAddr,
+        endpoint: Endpoint,
+        consent: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        let controller = self.controller.as_ref().context("没有已验证的本机控制器")?;
+        ensure!(controller.endpoint.is_local(), "仅允许本机控制器");
+        let client = crate::mihomo_api::MihomoClient::new(
+            controller.endpoint.clone(),
+            controller.secret.clone(),
+        )
+        .with_timeout(Duration::from_millis(800));
+        let exits = self.exits.clone();
+        let inbound = self.address.port();
+        // CONNECT can acknowledge before the tracker appears. Look up this socket only,
+        // before sending any upstream authentication bytes. Never retain the snapshot.
+        static SLOTS: Semaphore = Semaphore::const_new(4);
+        let allowed = consent.clone();
+        let slot = SLOTS.acquire().await?;
+        let verified = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let _slot = slot;
+            for delay in [0, 100, 250, 500, 900] {
+                std::thread::sleep(Duration::from_millis(delay));
+                ensure!(allowed.load(Ordering::Acquire), "已取消二跳核验");
+                let snapshot = client.connections().context("无法读取本机代理的连接状态")?;
+                if let Some(result) = socket_route(&snapshot, source, inbound, &endpoint, &exits) {
+                    return Ok(result);
+                }
+            }
+            Ok(false)
+        })
+        .await
+        .context("二跳核验任务中断")??;
+        ensure!(
+            verified && consent.load(Ordering::Acquire),
+            "未确认二级代理经过代理节点，未发送认证信息"
+        );
+        Ok(())
     }
 
     async fn connect(
         &self,
         profile: Option<&Profile>,
         destination: &str,
+        consent: &Arc<AtomicBool>,
     ) -> Result<(Tunnel, Duration)> {
         let start = Instant::now();
         let target = Endpoint::new(destination, 443);
         let upstream = profile.map(Profile::endpoint).transpose()?;
-        if let Some(endpoint) = &upstream {
+        let route = upstream
+            .as_ref()
+            .and_then(|e| self.rules.lookup(&e.host, e.port));
+        ensure!(
+            !matches!(
+                route,
+                Some(RuleDisposition::Direct | RuleDisposition::Reject)
+            ),
+            "本机规则对二级代理指定了直连或拒绝，已停止连接"
+        );
+        let verify = upstream.is_some() && self.controller.is_some() && route.is_none();
+        if verify {
             ensure!(
-                !matches!(
-                    self.policy(&endpoint.host),
-                    Some(RuleDisposition::Direct | RuleDisposition::Reject)
-                ),
-                "本机规则对二级代理指定了直连或拒绝，已停止连接"
+                consent.load(Ordering::Acquire),
+                "二级代理选路不明。请允许核验二跳，或在 Mihomo 中为代理地址指定代理节点"
             );
         }
         let mut stream = BufReader::new(
@@ -160,6 +198,10 @@ impl Vpn {
         )
         .await
         .context("本机代理未建立隧道")?;
+        if let Some(endpoint) = upstream.filter(|_| verify) {
+            self.verify_route(stream.get_ref().local_addr()?, endpoint, consent)
+                .await?;
+        }
         if let Some(profile) = profile {
             let auth = (!profile.username.is_empty()).then_some(profile);
             negotiate(&mut stream, profile.socks5, &target, auth)
@@ -169,38 +211,64 @@ impl Vpn {
         Ok((stream, start.elapsed()))
     }
 
-    pub async fn test(&self, profile: &Profile) -> Result<Duration> {
-        let (_, elapsed) = timeout(LIMIT, self.connect(Some(profile), "api.openai.com"))
-            .await
-            .context("检测超时")??;
+    pub async fn test(&self, profile: &Profile, consent: &Arc<AtomicBool>) -> Result<Duration> {
+        let (_, elapsed) = timeout(
+            LIMIT,
+            self.connect(Some(profile), "api.openai.com", consent),
+        )
+        .await
+        .context("检测超时")??;
         Ok(elapsed)
     }
 }
 
-fn disposition(inventory: &RoutingInventory, target: &str) -> RuleDisposition {
-    let mut name = target;
-    for _ in 0..32 {
-        match name.to_ascii_uppercase().as_str() {
-            "DIRECT" => return RuleDisposition::Direct,
-            "REJECT" | "REJECT-DROP" => return RuleDisposition::Reject,
-            _ => {}
-        }
-        let Some(definition) = inventory.definitions.iter().find(|d| d.name == name) else {
-            break;
-        };
-        if !definition.is_group {
-            return match definition.kind.to_ascii_uppercase().as_str() {
-                "DIRECT" => RuleDisposition::Direct,
-                "REJECT" | "REJECT-DROP" => RuleDisposition::Reject,
-                _ => RuleDisposition::Proxy,
-            };
-        }
-        let Some(selected) = definition.selected.as_deref() else {
-            break;
-        };
-        name = selected;
-    }
-    RuleDisposition::Proxy
+fn socket_route(
+    snapshot: &serde_json::Value,
+    source: SocketAddr,
+    inbound: u16,
+    target: &Endpoint,
+    exits: &[String],
+) -> Option<bool> {
+    let port = |v: &serde_json::Value| v.as_str()?.parse::<u16>().ok();
+    let mut matched = snapshot["connections"].as_array()?.iter().filter(|entry| {
+        let m = &entry["metadata"];
+        m["network"] == "tcp"
+            && port(&m["sourcePort"]) == Some(source.port())
+            && m["sourceIP"]
+                .as_str()
+                .and_then(|ip| ip.parse::<IpAddr>().ok())
+                .map(|ip| ip.to_canonical())
+                == Some(source.ip().to_canonical())
+            && port(&m["inboundPort"]) == Some(inbound)
+            && port(&m["destinationPort"]) == Some(target.port)
+            && match target.host.parse::<IpAddr>() {
+                Ok(ip) => {
+                    m["destinationIP"]
+                        .as_str()
+                        .and_then(|s| s.parse::<IpAddr>().ok())
+                        == Some(ip)
+                }
+                Err(_) => m["host"]
+                    .as_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&target.host)),
+            }
+    });
+    let chain = matched.next()?["chains"].as_array()?;
+    Some(
+        matched.next().is_none()
+            && chain
+                .first()
+                .and_then(|v| v.as_str())
+                .is_some_and(|leaf| exits.iter().any(|name| name == leaf))
+            && chain.iter().all(|v| {
+                v.as_str().is_some_and(|s| {
+                    !matches!(
+                        s,
+                        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+                    )
+                })
+            }),
+    )
 }
 
 async fn negotiate(
@@ -313,12 +381,14 @@ pub struct Hit {
     pub service: &'static str,
     pub target: Target,
     pub download: bool,
+    pub unresolved: bool,
     pub when: Instant,
     pub elapsed: Result<Duration, String>,
 }
 
 #[derive(Clone)]
 struct Plan {
+    consent: Arc<AtomicBool>,
     routes: Arc<Routes>,
     vpn: Option<Vpn>,
     latest: watch::Sender<Option<Hit>>,
@@ -331,6 +401,7 @@ impl Plan {
         let policy = service.and_then(|_| vpn.policy(host));
         let target = match policy {
             Some(RuleDisposition::Direct | RuleDisposition::Reject) => Target::LocalDefault,
+            None if vpn.controller.is_some() => Target::LocalDefault,
             _ => self.routes.route(service.map(|s| s.id), host),
         };
         let profile = match target {
@@ -340,7 +411,7 @@ impl Plan {
         let opened = if policy == Some(RuleDisposition::Reject) {
             Err(anyhow::anyhow!("本机规则拒绝此连接"))
         } else {
-            timeout(LIMIT, vpn.connect(profile, host))
+            timeout(LIMIT, vpn.connect(profile, host, &self.consent))
                 .await
                 .context("隧道超时")
                 .and_then(|r| r)
@@ -350,6 +421,7 @@ impl Plan {
                 service: service.label,
                 target,
                 download: is_download(host),
+                unresolved: vpn.controller.is_some() && policy.is_none() && !is_download(host),
                 when: Instant::now(),
                 elapsed: opened
                     .as_ref()
@@ -393,11 +465,17 @@ pub struct Relay {
 }
 
 impl Relay {
-    pub fn start(runtime: &Runtime, routes: Arc<Routes>, vpn: Option<Vpn>) -> Result<Self> {
+    pub fn start(
+        runtime: &Runtime,
+        routes: Arc<Routes>,
+        vpn: Option<Vpn>,
+        consent: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let listener = runtime
             .block_on(TcpListener::bind(ENTRY))
             .context("本机分流端口 17893 不可用")?;
         let (plan, receiver) = watch::channel(Plan {
+            consent,
             routes,
             vpn,
             latest: watch::channel(None).0,
@@ -423,7 +501,9 @@ impl Relay {
     }
 
     pub fn update(&self, routes: Arc<Routes>, vpn: Option<Vpn>) {
+        let consent = self.plan.borrow().consent.clone();
         self.plan.send_replace(Plan {
+            consent,
             routes,
             vpn,
             latest: watch::channel(None).0,
@@ -460,8 +540,9 @@ mod tests {
         Vpn {
             address,
             socks5,
-            controller_linked: false,
-            rules: Arc::new([]),
+            controller: None,
+            exits: Arc::new([]),
+            rules: Policy::default(),
         }
     }
 
@@ -502,21 +583,32 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut inventory = RoutingInventory {
+        let mut inventory = RuntimeRoutingSnapshot {
             mode: "rule".into(),
-            rules: [
-                "DOMAIN,api.openai.com,PROXY",
-                "DOMAIN-SUFFIX,openai.com,DIRECT",
-                "DomainKeyword,blocked,REJECT",
-                "MATCH,PROXY",
-            ]
-            .iter()
-            .map(|r| RuleEntry::from_config(r).unwrap())
-            .collect(),
+            controller: Some(Endpoint::local(9090)),
+            rules: crate::routing::RoutingRulesSnapshot::from_api(&serde_json::json!({"rules":[
+                {"type":"Domain","payload":"api.openai.com","proxy":"PROXY"},
+                {"type":"DomainSuffix","payload":"openai.com","proxy":"DIRECT"},
+                {"type":"DomainKeyword","payload":"blocked","proxy":"REJECT"},
+                {"type":"Match","proxy":"PROXY"}
+            ]})),
+            definitions: crate::routing::definitions_from_proxies(
+                &serde_json::json!({"proxies":{"PROXY":{"type":"Http"}}}),
+            ),
             ..Default::default()
         };
-        let discovered = Vpn::discover(&report, &inventory).unwrap();
-        assert!(discovered.controller_linked);
+        let discovered = Vpn::discover(&report, Some(&inventory)).unwrap();
+        assert!(discovered.controller.is_some());
+        let mut page = super::super::Page::default();
+        page.discover(Some(&report), Some(&inventory));
+        page.verification.store(true, Ordering::Release);
+        let mut offline = report.clone();
+        offline.controllers.clear();
+        offline.system_proxy.enabled = true;
+        offline.system_proxy.endpoint = offline.selected_proxy.clone();
+        page.discover(Some(&offline), None);
+        assert!(page.vpn.is_none());
+        assert!(!page.verification.load(Ordering::Acquire));
         assert_eq!(
             discovered.policy("API.openai.com"),
             Some(RuleDisposition::Proxy)
@@ -534,20 +626,120 @@ mod tests {
             Some(RuleDisposition::Proxy)
         );
         inventory.mode = "direct".into();
-        assert!(Vpn::discover(&report, &inventory).is_none());
+        assert!(Vpn::discover(&report, Some(&inventory)).is_none());
         inventory.mode = "rule".into();
         report.selected_protocol = None;
-        assert!(Vpn::discover(&report, &inventory).is_none());
+        assert!(Vpn::discover(&report, Some(&inventory)).is_none());
         report.selected_protocol = Some(ProxyProtocol::Socks5);
         report.controllers.clear();
-        assert!(Vpn::discover(&report, &inventory).is_none());
+        assert!(Vpn::discover(&report, Some(&inventory)).is_none());
         report.system_proxy.enabled = true;
         report.system_proxy.endpoint = report.selected_proxy.clone();
-        let system_only = Vpn::discover(&report, &inventory).unwrap();
+        let system_only = Vpn::discover(&report, Some(&inventory)).unwrap();
         assert!(system_only.socks5);
-        assert!(!system_only.controller_linked);
+        assert!(system_only.controller.is_none());
         report.listeners.push(Listener { pid: 234, ..proxy });
-        assert!(Vpn::discover(&report, &inventory).is_none());
+        assert!(Vpn::discover(&report, Some(&inventory)).is_none());
+    }
+
+    #[test]
+    fn evidence_requires_unique_exact_socket_and_known_proxy_leaf() {
+        use serde_json::json;
+        let src = "127.0.0.1:52001".parse().unwrap();
+        let target = Endpoint::new("isp.example", 12345);
+        let item = json!({"metadata":{"network":"tcp","sourceIP":"127.0.0.1","sourcePort":"52001",
+            "destinationPort":"12345","inboundPort":"7891","host":"isp.example"},"chains":["exit","AI"]});
+        let check = |rows: Vec<serde_json::Value>| {
+            socket_route(
+                &json!({"connections":rows}),
+                src,
+                7891,
+                &target,
+                &["exit".to_string()],
+            )
+        };
+        assert_eq!(check(vec![item.clone()]), Some(true));
+        assert_eq!(check(vec![item.clone(), item.clone()]), Some(false));
+        for field in [
+            "network",
+            "sourceIP",
+            "sourcePort",
+            "inboundPort",
+            "destinationPort",
+            "host",
+        ] {
+            let mut wrong = item.clone();
+            wrong["metadata"][field] = json!("other");
+            assert_eq!(check(vec![wrong]), None);
+        }
+        for chain in [
+            json!(["DIRECT", "AI"]),
+            json!(["other", "AI"]),
+            json!(["exit", "REJECT"]),
+            json!([]),
+        ] {
+            let mut wrong = item.clone();
+            wrong["chains"] = chain;
+            assert_eq!(check(vec![wrong]), Some(false));
+        }
+    }
+
+    #[test]
+    fn unknown_exit_needs_consent_and_direct_never_gets_authentication() {
+        runtime().unwrap().block_on(async {
+            let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut vpn = vpn(local.local_addr().unwrap(), false);
+            let port = vpn.address.port();
+            vpn.controller = Some(ControllerInfo {
+                endpoint: Endpoint::local(api.local_addr().unwrap().port()),
+                secret: None,
+                version: None,
+            });
+            vpn.exits = Arc::new(["test".into()]);
+            let allowed = Arc::new(AtomicBool::new(false));
+            assert!(vpn
+                .test(&profile(false), &allowed)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("允许核验"));
+            allowed.store(true, Ordering::Release);
+            let server = tokio::spawn(async move {
+                let (stream, peer) = local.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                accept_hop(&mut stream, false, false, "isp.example", 12345).await;
+                let mut ctl = BufReader::new(api.accept().await.unwrap().0);
+                assert!(header(&mut ctl)
+                    .await
+                    .unwrap()
+                    .starts_with(b"GET /connections "));
+                let body = serde_json::json!({"connections":[{"metadata":{
+                    "network":"tcp","sourceIP":"127.0.0.1","sourcePort":peer.port().to_string(),
+                    "destinationPort":"12345","inboundPort":port.to_string(),"host":"isp.example"
+                },"chains":["DIRECT","some group"]}]})
+                .to_string();
+                ctl.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).await.unwrap();
+                assert!(bytes.is_empty());
+            });
+            let error = vpn.test(&profile(false), &allowed).await.unwrap_err();
+            assert!(error.to_string().contains("未发送认证信息"), "{error:#}");
+            timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap();
+        });
     }
 
     async fn expect_bytes(stream: &mut Tunnel, bytes: &[u8]) {
@@ -603,7 +795,7 @@ mod tests {
                         line.username.clear();
                         line.password.clear();
                     }
-                    vpn.test(&line).await.unwrap();
+                    vpn.test(&line, &Arc::default()).await.unwrap();
                     server.await.unwrap();
                 }
             }
@@ -622,6 +814,7 @@ mod tests {
                 let vpn = vpn(local.local_addr().unwrap(), false);
                 let (latest, _) = watch::channel(None);
                 let plan = Plan {
+                    consent: Arc::default(),
                     routes: Arc::new(routes),
                     vpn: Some(vpn),
                     latest: latest.clone(),

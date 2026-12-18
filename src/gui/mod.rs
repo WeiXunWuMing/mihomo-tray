@@ -8,6 +8,8 @@ mod routing;
 mod single_instance;
 mod tray;
 mod worker;
+pub(crate) use ai::geosite::GeoSite;
+pub use ai::system::wait_for_pac_owner;
 
 pub use app::run;
 pub use single_instance::InstanceLock;

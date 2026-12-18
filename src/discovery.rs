@@ -38,7 +38,7 @@ pub struct Candidate {
     pub tcp_ok: bool,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct ControllerInfo {
     pub endpoint: Endpoint,
     pub version: Option<String>,
