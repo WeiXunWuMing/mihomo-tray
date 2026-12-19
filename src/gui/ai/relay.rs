@@ -247,33 +247,49 @@ impl Vpn {
     }
 
     pub fn policy(&self, host: &str) -> Option<RuleDisposition> {
-        self.decision(host).ok()?.1
+        self.decision(host, false).ok()?.1
     }
 
-    fn decision(&self, host: &str) -> Result<(&Hop, Option<RuleDisposition>)> {
-        let primary = self.local.rules.lookup(host, 443);
-        if primary == Some(RuleDisposition::Proxy) && !matches!(self.uplink, Ok(None)) {
-            let hop = self.first()?;
-            return Ok((hop, hop.rules.lookup(host, 443)));
+    fn decision(
+        &self,
+        host: &str,
+        enhanced: bool,
+    ) -> Result<(&Hop, Option<RuleDisposition>, bool)> {
+        // A linked tray must independently approve the original hostname.
+        if !matches!(self.uplink, Ok(None)) {
+            let primary = self.local.rules.lookup(host, 443);
+            if primary != Some(RuleDisposition::Proxy) {
+                return Ok((&self.local, primary, false));
+            }
         }
-        Ok((&self.local, primary))
+        let hop = self.first()?;
+        let action = hop.rules.lookup(host, 443);
+        if enhanced && action.is_none() && hop.controller.is_some() && !hop.exits.is_empty() {
+            let extra = hop.rules.enhanced(host);
+            return Ok((hop, extra, extra == Some(RuleDisposition::Proxy)));
+        }
+        Ok((hop, action, false))
     }
 
-    fn route(&self, host: &str, target: Target) -> Result<(&Hop, Target)> {
+    pub(in crate::gui) fn enhanced_policy(&self, host: &str) -> Option<RuleDisposition> {
+        self.decision(host, true).ok()?.1
+    }
+
+    fn route(&self, host: &str, target: Target, enhanced: bool) -> Result<(&Hop, Target, bool)> {
         if target == Target::LocalDefault {
-            return Ok((&self.local, target));
+            return Ok((&self.local, target, false));
         }
-        let (hop, action) = self.decision(host)?;
+        let (hop, action, extra) = self.decision(host, enhanced)?;
         if hop.controller.is_some() || !matches!(self.uplink, Ok(None)) {
             ensure!(!hop.exits.is_empty(), "没有可用的 VPN 节点");
             match action {
                 Some(RuleDisposition::Reject) => bail!("VPN 规则拒绝此连接"),
-                Some(RuleDisposition::Direct) => return Ok((hop, Target::LocalDefault)),
+                Some(RuleDisposition::Direct) => return Ok((hop, Target::LocalDefault, false)),
                 Some(RuleDisposition::Proxy) => (),
                 None => bail!("无法确定目标的分流规则，已阻止双跳降级。可手动选择本机代理"),
             }
         }
-        Ok((hop, target))
+        Ok((hop, target, extra))
     }
 
     pub async fn test(&self, profile: &Profile, consent: &Arc<AtomicBool>) -> Result<Duration> {
@@ -452,6 +468,7 @@ impl Hop {
         profile: Option<&Profile>,
         target: &Endpoint,
         consent: &Arc<AtomicBool>,
+        enhanced: bool,
     ) -> Result<(Tunnel, Duration, bool, Option<String>)> {
         let start = Instant::now();
         let upstream = profile.map(Profile::endpoint).transpose()?;
@@ -465,9 +482,16 @@ impl Hop {
             ),
             "本机规则对二级代理指定了直连或拒绝，已停止连接"
         );
+        ensure!(
+            !enhanced || (upstream.is_some() && self.controller.is_some()),
+            "增强分流需要核验 VPN"
+        );
         let verify = upstream.is_some()
             && self.controller.is_some()
-            && (self.verify_always || route.is_none() || consent.load(Ordering::Acquire));
+            && (enhanced
+                || self.verify_always
+                || route.is_none()
+                || consent.load(Ordering::Acquire));
         if verify {
             ensure!(
                 consent.load(Ordering::Acquire),
@@ -518,6 +542,7 @@ impl Hop {
                 Some(profile),
                 &Endpoint::new("api.openai.com", 443),
                 consent,
+                false,
             ),
         )
         .await
@@ -718,6 +743,7 @@ fn destination(bytes: &[u8]) -> Result<(&str, u16)> {
 }
 
 pub struct Hit {
+    pub enhanced: bool,
     pub service: &'static str,
     pub target: Target,
     pub download: bool,
@@ -744,23 +770,28 @@ impl Plan {
         let service = find_service(host).filter(|_| port == 443);
         let destination = Endpoint::new(host, port);
         let requested = self.routes.route(service.map(|s| s.id), host);
-        let route = vpn.route(host, requested);
-        let (port, target) = route
-            .as_ref()
-            .map_or((None, requested), |(hop, t)| (Some(hop.address.port()), *t));
+        let route = vpn.route(host, requested, self.routes.enhanced);
+        let enhanced = route.as_ref().is_ok_and(|(_, _, e)| *e);
+        let (port, target) = route.as_ref().map_or((None, requested), |(hop, t, _)| {
+            (Some(hop.address.port()), *t)
+        });
         let opened = async {
-            let (hop, _) = route?;
+            let (hop, _, _) = route?;
             let profile = match target {
                 Target::LocalDefault => None,
                 _ => Some(self.routes.profiles.get(&target).context("线路未保存")?),
             };
-            timeout(LIMIT, hop.connect(profile, &destination, &self.consent))
-                .await
-                .context("隧道超时")?
+            timeout(
+                LIMIT,
+                hop.connect(profile, &destination, &self.consent, enhanced),
+            )
+            .await
+            .context("隧道超时")?
         }
         .await;
         if let Some(service) = service {
             self.latest.send_replace(Some(Hit {
+                enhanced,
                 service: service.label,
                 target,
                 download: is_download(host),
@@ -889,6 +920,11 @@ pub(super) struct Trial {
 }
 
 impl Trial {
+    pub fn policy(&self, host: &str, enhanced: bool) -> Option<RuleDisposition> {
+        let plan = self.relay.plan.borrow();
+        plan.vpn.as_ref()?.decision(host, enhanced).ok()?.1
+    }
+
     pub fn start(runtime: &Runtime, current: &Relay) -> Result<Self> {
         let mut plan = current.plan.borrow().clone();
         ensure!(plan.consent.load(Ordering::Acquire), "请先允许核验双跳");
@@ -896,7 +932,9 @@ impl Trial {
             .vpn
             .take()
             .and_then(|v| v.uplink.ok().flatten())
-            .filter(|h| h.controller.is_some() && h.verify_always && h.rules.known())
+            .filter(|h| {
+                h.controller.is_some() && !h.exits.is_empty() && h.verify_always && h.rules.known()
+            })
             .context("未确认独立的前置 VPN")?;
         let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0"))?;
         let address = listener.local_addr()?;
@@ -930,7 +968,10 @@ impl Trial {
                 // connection must never count as a successful double-hop trial.
                 for host in hosts {
                     ensure!(
-                        vpn.route(host, target).with_context(|| host)?.1 == target,
+                        vpn.route(host, target, plan.routes.enhanced)
+                            .with_context(|| host)?
+                            .1
+                            == target,
                         "{host} 由 VPN 直连，无法验证双跳"
                     );
                 }
@@ -1033,7 +1074,7 @@ mod tests {
             assert!(vpn.local.controller.is_none() && matches!(vpn.uplink, Ok(None)));
             assert_eq!(vpn.policy("chatgpt.com"), None);
             assert_eq!(
-                vpn.route("chatgpt.com", Target::Isp).unwrap().1,
+                vpn.route("chatgpt.com", Target::Isp, false).unwrap().1,
                 Target::Isp
             );
         }
@@ -1288,7 +1329,7 @@ proxy-groups:
         );
         assert!(Vpn::discover(&report, Some(&front), None)
             .unwrap()
-            .route("chatgpt.com", Target::Isp)
+            .route("chatgpt.com", Target::Isp, false)
             .is_ok());
         report.listeners.retain(|l| l.pid != 123);
         report.controllers.remove(0);
@@ -1299,16 +1340,20 @@ proxy-groups:
         let vpn = discover(&report, &front).unwrap();
         assert!(matches!(vpn.uplink, Ok(None)));
         assert!(vpn.local.needs_consent(&profile(false)));
-        let (hop, line) = vpn.route("chatgpt.com", Target::Isp).unwrap();
+        let (hop, line, _) = vpn.route("chatgpt.com", Target::Isp, false).unwrap();
         assert_eq!((hop.address.port(), line), (7890, Target::Isp));
         assert_eq!(
-            vpn.route("original.openai.com", Target::Isp).unwrap().1,
+            vpn.route("original.openai.com", Target::Isp, false)
+                .unwrap()
+                .1,
             Target::LocalDefault
         );
-        assert!(vpn.route("deny.openai.com", Target::Isp).is_err());
+        assert!(vpn.route("deny.openai.com", Target::Isp, false).is_err());
 
         let blocked = |r: &DiscoveryReport, rt: &RuntimeRoutingSnapshot| {
-            assert!(discover(r, rt).is_none_or(|v| v.route("chatgpt.com", Target::Isp).is_err()));
+            assert!(
+                discover(r, rt).is_none_or(|v| v.route("chatgpt.com", Target::Isp, false).is_err())
+            );
         };
         front.inbounds.insert(7890, "DEFAULT-SOCKS");
         blocked(&report, &front);
@@ -1327,9 +1372,9 @@ proxy-groups:
                      primary: &RuntimeRoutingSnapshot,
                      front: Option<&RuntimeRoutingSnapshot>| {
             let vpn = Vpn::discover(report, Some(primary), front).unwrap();
-            assert!(vpn.route("chatgpt.com", Target::Isp).is_err());
+            assert!(vpn.route("chatgpt.com", Target::Isp, false).is_err());
             assert_eq!(
-                vpn.route("chatgpt.com", Target::LocalDefault)
+                vpn.route("chatgpt.com", Target::LocalDefault, false)
                     .unwrap()
                     .0
                     .address
@@ -1343,7 +1388,7 @@ proxy-groups:
             ("original.openai.com", 7890, Target::LocalDefault),
             ("chatgpt.com", 7890, Target::Isp),
         ] {
-            let (hop, chosen) = vpn.route(domain, Target::Isp).unwrap();
+            let (hop, chosen, _) = vpn.route(domain, Target::Isp, false).unwrap();
             assert_eq!((hop.address.port(), chosen), (port, target));
         }
         for domain in [
@@ -1351,7 +1396,7 @@ proxy-groups:
             "deny.openai.com",
             "unknown.openai.com",
         ] {
-            assert!(vpn.route(domain, Target::Residential).is_err());
+            assert!(vpn.route(domain, Target::Residential, false).is_err());
         }
         let mut page = super::super::Page::default();
         page.discover(Some(&report), Some(&primary), Some(&front));
@@ -1414,6 +1459,77 @@ proxy-groups:
         .await
         .unwrap();
         accept_hop(&mut peer, socks, true, host, 443).await;
+    }
+
+    #[test]
+    fn enhanced_requires_the_original_tray_and_the_actual_vpn_socket() {
+        use crate::routing::RoutingRulesSnapshot;
+        use serde_json::json;
+        runtime().unwrap().block_on(async {
+            let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ctl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = first.local_addr().unwrap().port();
+            let (report, mut primary, mut front) =
+                linked_fixture(7891, port, ctl.local_addr().unwrap().port());
+            front.rules = RoutingRulesSnapshot::from_api(&json!({"rules":[
+                {"type":"Domain","payload":"isp.example","proxy":"vpn-node"},
+                {"type":"GeoIP","payload":"private","proxy":"DIRECT"},
+                {"type":"Match","proxy":"vpn-node"}
+            ]}));
+            let linked = Vpn::discover(&report, Some(&primary), Some(&front)).unwrap();
+            assert!(linked.route("chatgpt.com", Target::Isp, false).is_err());
+            assert!(linked.route("chatgpt.com", Target::Isp, true).unwrap().2);
+            assert!(linked
+                .route("blocked.openai.com", Target::Isp, true)
+                .is_err());
+            assert_eq!(
+                linked
+                    .route("direct.openai.com", Target::Isp, true)
+                    .unwrap()
+                    .1,
+                Target::LocalDefault
+            );
+            primary.rules = RoutingRulesSnapshot::from_api(&json!({"rules":[
+                {"type":"GeoIP","payload":"cn","proxy":"DIRECT"},
+                {"type":"Match","proxy":"saved"}
+            ]}));
+            let unclear = Vpn::discover(&report, Some(&primary), Some(&front)).unwrap();
+            assert!(unclear.route("chatgpt.com", Target::Isp, true).is_err());
+
+            let mut local = linked.uplink.unwrap().unwrap();
+            local.verify_always = false;
+            assert!(!local.needs_consent(&profile(false)));
+            let mut routes = Routes::default();
+            routes.put(Target::Isp, profile(false)).unwrap();
+            routes.enhanced = true;
+            let plan = Plan {
+                vpn: Some(Vpn {
+                    local,
+                    uplink: Ok(None),
+                }),
+                routes: Arc::new(routes),
+                consent: Arc::default(),
+                latest: watch::channel(None).0,
+            };
+            assert!(plan.open("chatgpt.com", 443).await.is_err());
+            plan.consent.store(true, Ordering::Release);
+            let server = tokio::spawn(async move {
+                verified_connect(&first, &ctl, "chatgpt.com", false, "vpn-node").await;
+                for (host, port) in [("downloads.chatgpt.com", 443), ("chatgpt.com", 8443)] {
+                    let mut peer = BufReader::new(first.accept().await.unwrap().0);
+                    accept_hop(&mut peer, false, false, host, port).await;
+                }
+            });
+            assert!(plan.open("chatgpt.com", 443).await.unwrap().1);
+            assert!(plan
+                .latest
+                .borrow()
+                .as_ref()
+                .is_some_and(|h| h.enhanced && h.verified && h.target == Target::Isp));
+            assert!(!plan.open("downloads.chatgpt.com", 443).await.unwrap().1);
+            assert!(!plan.open("chatgpt.com", 8443).await.unwrap().1);
+            server.await.unwrap();
+        });
     }
 
     #[test]
@@ -1537,6 +1653,15 @@ proxy-groups:
                 latest: watch::channel(None).0,
             },
         ));
+        page.set_enhanced(true);
+        assert!(page.enhanced());
+        let saved = serde_json::to_vec(page.saved.as_ref()).unwrap();
+        assert!(!serde_json::from_slice::<Routes>(&saved).unwrap().enhanced);
+        let retired = page.verification.clone();
+        page.set_enhanced(false);
+        assert!(!retired.load(Ordering::Acquire));
+        assert!(page.verification.load(Ordering::Acquire));
+        page.set_enhanced(true);
         let screen = |page: &mut Page| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -1579,6 +1704,7 @@ proxy-groups:
             Trial::start(page.runtime.as_ref().unwrap(), page.relay.as_ref().unwrap()).unwrap();
         trial.result = Some(Ok(()));
         trial.relay.plan.borrow().latest.send_replace(Some(Hit {
+            enhanced: false,
             service: "OpenAI / ChatGPT",
             target: Target::Isp,
             download: false,
@@ -1598,6 +1724,9 @@ proxy-groups:
             .any(|s| s == "打开分流窗口" || s == "系统接入" || s == "复制入口"));
         let previous = page.verification.clone();
         page.set_verification(false);
+        assert!(!page.enhanced());
+        page.set_enhanced(true);
+        assert!(!page.enhanced());
         page.set_verification(true);
         assert!(!previous.load(Ordering::Acquire));
         assert!(page.trial.is_none());
@@ -1615,6 +1744,13 @@ proxy-groups:
         let buttons = screen(&mut page);
         assert!(buttons.iter().any(|s| s == "确认开启"));
         assert!(!buttons.iter().any(|s| s == "试用单 VPN"));
+        let token = page.verification.clone();
+        page.set_enhanced(true);
+        Arc::make_mut(&mut page.saved).remove(Target::Isp);
+        page.sync_relay();
+        assert!(!token.load(Ordering::Acquire));
+        assert!(!page.enhanced() && page.relay.is_none());
+        assert!(page.assisted.iter().all(|n| *n == 0));
     }
 
     #[test]
@@ -1662,7 +1798,7 @@ proxy-groups:
             RoutingRulesSnapshot::from_api(&json!({"rules":[{"type":"Match","proxy":"vpn-node"}]}));
         let linked = Vpn::discover(&report, Some(&primary), Some(&front)).unwrap();
         assert_eq!(
-            linked.route("chatgpt.com", Target::Isp).unwrap().1,
+            linked.route("chatgpt.com", Target::Isp, false).unwrap().1,
             Target::LocalDefault
         );
         current.update(routes, Some(linked), consent);
@@ -1823,6 +1959,7 @@ proxy-groups:
                         Some(&profile(false)),
                         &Endpoint::new("api.openai.com", 443),
                         &allowed,
+                        false,
                     ),
                 )
                 .await
@@ -1846,6 +1983,7 @@ proxy-groups:
                     Some(&profile(false)),
                     &Endpoint::new("api.openai.com", 443),
                     &allowed,
+                    false,
                 )
                 .await
                 .unwrap();

@@ -54,6 +54,8 @@ enum Condition {
     Suffix(String),
     Keyword(String),
     Cidr(IpNet, bool),
+    Provider(Arc<super::mrs::Set>),
+    GeoIp,
     Site(Arc<super::geosite::GeoSite>),
     Port(PortRanges),
     Always,
@@ -182,6 +184,19 @@ impl Policy {
                         .unwrap_or(Condition::Unknown)
                 }
                 "match" => Condition::Always,
+                "ruleset" => runtime
+                    .rules
+                    .sets
+                    .get(payload)
+                    .cloned()
+                    .map(Condition::Provider)
+                    .unwrap_or(Condition::Unknown),
+                "geoip"
+                    if payload.eq_ignore_ascii_case("private")
+                        || payload.eq_ignore_ascii_case("cn") =>
+                {
+                    Condition::GeoIp
+                }
                 "geosite" => {
                     let cfg = &report.config_routing;
                     let category = payload.to_ascii_lowercase();
@@ -220,6 +235,23 @@ impl Policy {
     }
 
     pub fn lookup(&self, host: &str, port: u16) -> Option<Action> {
+        self.evaluate(host, port, false)
+    }
+
+    /// Only for an explicitly enabled AI destination. Never for the ISP
+    /// endpoint, arbitrary user input, or to infer the VPN's actual decision.
+    pub(super) fn enhanced(&self, host: &str) -> Option<Action> {
+        let host = crate::presets::normalized_domain(host)?;
+        if crate::presets::find_service(host).is_none()
+            || crate::presets::is_download(host)
+            || crate::presets::matches_domain_suffix(host, "oaistatsig.com")
+        {
+            return None;
+        }
+        self.evaluate(host, 443, true)
+    }
+
+    fn evaluate(&self, host: &str, port: u16, enhanced: bool) -> Option<Action> {
         let ip = host.parse::<IpAddr>().ok();
         let host = host.to_ascii_lowercase();
         let mut possible = None;
@@ -232,9 +264,22 @@ impl Policy {
                 Condition::Keyword(d) => ip.is_none() && host.contains(d),
                 Condition::Port(ranges) => ranges.contains(port),
                 Condition::Site(site) => ip.is_none() && site.matches(&host)?,
+                Condition::Provider(set) if enhanced => match set.as_ref() {
+                    super::mrs::Set::Domain(domains) => domains.matches(&host)?,
+                    super::mrs::Set::Ip if *action == Some(Action::Direct) => continue,
+                    _ => return None,
+                },
+                Condition::GeoIp if enhanced && *action == Some(Action::Direct) => continue,
+                Condition::Provider(_) | Condition::GeoIp => return None,
                 Condition::Cidr(net, no_resolve) => match ip {
                     Some(ip) => net.contains(&ip),
                     None if *no_resolve => false,
+                    // Opt-in gives an explicit AI hostname precedence over
+                    // potential IP direct rules without resolving it locally.
+                    None if enhanced && net.prefix_len() > 0 && *action == Some(Action::Direct) => {
+                        continue
+                    }
+                    None if enhanced && *action != Some(Action::Proxy) => return None,
                     // Without DNS this rule might match. A later definite match
                     // is conclusive only if every possible outcome agrees.
                     None => {
@@ -279,6 +324,79 @@ mod tests {
             }})),
             rules: RoutingRulesSnapshot::from_api(&json!({"rules":rules})),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enhanced_only_relaxes_ip_direct_for_curated_ai() {
+        let mut rt = runtime(json!([
+            {"type":"IPCIDR","payload":"192.168.0.0/16","proxy":"Home"},
+            {"type":"GeoIP","payload":"private","proxy":"DIRECT"},
+            {"type":"RuleSet","payload":"local","proxy":"DIRECT"},
+            {"type":"Domain","payload":"blocked.openai.com","proxy":"Stop"},
+            {"type":"Domain","payload":"home.openai.com","proxy":"Home"},
+            {"type":"Match","proxy":"AI"}
+        ]));
+        let compile =
+            |rt: &RuntimeRoutingSnapshot| Policy::compile(&DiscoveryReport::default(), rt, 7891);
+        assert_eq!(compile(&rt).enhanced("chatgpt.com"), None);
+        rt.rules
+            .sets
+            .insert("local".into(), Arc::new(crate::gui::RuleSet::Ip));
+        let policy = compile(&rt);
+        assert_eq!(policy.lookup("chatgpt.com", 443), None);
+        assert_eq!(policy.enhanced("CHATGPT.com."), Some(Action::Proxy));
+        assert_eq!(policy.enhanced("blocked.openai.com"), Some(Action::Reject));
+        assert_eq!(policy.enhanced("home.openai.com"), Some(Action::Direct));
+        for name in [
+            "downloads.chatgpt.com",
+            "desktop-release.openai.com",
+            "oaistatsig.com",
+            "events.oaistatsig.com",
+            "isp.example",
+            "1.1.1.1",
+            "google.com",
+            "notchatgpt.com",
+        ] {
+            assert_eq!(policy.enhanced(name), None, "{name}");
+        }
+        rt.rules.invalid_entries = 1;
+        assert_eq!(compile(&rt).enhanced("chatgpt.com"), None);
+        rt.rules.invalid_entries = 0;
+        rt.mode = "direct".into();
+        assert_eq!(compile(&rt).enhanced("chatgpt.com"), None);
+    }
+
+    #[test]
+    fn enhanced_stops_at_possible_reject_unknown_or_global_direct() {
+        for (kind, payload, target) in [
+            ("IPCIDR", "192.168.0.0/16", "Stop"),
+            ("GeoIP", "CN", "REJECT"),
+            ("IPCIDR", "0.0.0.0/0", "DIRECT"),
+            ("IPCIDR", "::/0", "Home"),
+            ("GeoIP", "private", "Loop"),
+            ("GeoIP", "other", "DIRECT"),
+            ("DstPort", "bad", "DIRECT"),
+            ("RuleSet", "unknown", "DIRECT"),
+            ("RuleSet", "ip", "Stop"),
+            ("RuleSet", "ip", "Loop"),
+            ("DomainRegex", ".*", "Stop"),
+            ("Match", "", "Loop"),
+        ] {
+            let mut rt = runtime(json!([
+                {"type":"IPCIDR","payload":"10.0.0.0/8","proxy":"Home"},
+                {"type":kind,"payload":payload,"proxy":target},
+                {"type":"Match","proxy":"AI"}
+            ]));
+            rt.rules
+                .sets
+                .insert("ip".into(), Arc::new(crate::gui::RuleSet::Ip));
+            let policy = Policy::compile(&DiscoveryReport::default(), &rt, 7891);
+            assert_eq!(
+                policy.enhanced("chatgpt.com"),
+                None,
+                "{kind} {payload} {target}"
+            );
         }
     }
 

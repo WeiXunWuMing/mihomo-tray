@@ -1762,6 +1762,7 @@ impl DockApp {
 
 impl eframe::App for DockApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.worker.set_enhanced(self.ai.enhanced());
         if self.should_quit && self.finish_quit(ctx) {
             return;
         }

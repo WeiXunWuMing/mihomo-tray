@@ -208,6 +208,9 @@ pub struct UnavailableUpstream {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ConfigRoutingSnapshot {
+    #[cfg(all(windows, feature = "gui"))]
+    #[serde(skip)]
+    pub(crate) local_mrs: BTreeSet<String>,
     #[serde(skip)]
     pub site_names: BTreeMap<usize, String>,
     #[cfg(all(windows, feature = "gui"))]
@@ -240,6 +243,9 @@ pub struct ConfigRoutingSnapshot {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RoutingRulesSnapshot {
+    #[cfg(all(windows, feature = "gui"))]
+    #[serde(skip)]
+    pub(crate) sets: BTreeMap<String, Arc<crate::gui::RuleSet>>,
     #[serde(skip)]
     pub site_sizes: BTreeMap<usize, usize>,
     /// In-memory active rules, independent of the diagnostics sample limit.
@@ -314,6 +320,8 @@ impl RoutingRulesSnapshot {
             active.push((index, parsed_rule));
         }
         Self {
+            #[cfg(all(windows, feature = "gui"))]
+            sets: BTreeMap::new(),
             active: active.into(),
             site_sizes,
             available: true,
@@ -929,6 +937,24 @@ pub fn config_snapshot(config: &MihomoConfig) -> ConfigRoutingSnapshot {
         listen_endpoints: config.proxy_endpoints(),
         ..ConfigRoutingSnapshot::default()
     };
+    #[cfg(all(windows, feature = "gui"))]
+    for (name, entry) in &config.routing.rule_providers {
+        if let Some(provider) = &entry.0 {
+            if provider.kind.eq_ignore_ascii_case("file")
+                && !provider.disable.unwrap_or(false)
+                && !provider.disabled.unwrap_or(false)
+                && provider.path.as_deref().is_some_and(|p| {
+                    let path = p
+                        .strip_prefix("./")
+                        .or_else(|| p.strip_prefix(".\\"))
+                        .unwrap_or(p);
+                    path == format!("{name}.mrs")
+                })
+            {
+                snapshot.local_mrs.insert(name.clone());
+            }
+        }
+    }
     for entry in &config.routing.proxies {
         let Some(proxy) = entry.0.as_ref() else {
             snapshot.invalid_entries += 1;

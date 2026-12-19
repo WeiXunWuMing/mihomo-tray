@@ -77,6 +77,9 @@ impl Profile {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Routes {
+    // The exception is local to the current verified VPN session.
+    #[serde(skip)]
+    pub enhanced: bool,
     pub profiles: BTreeMap<Target, Profile>,
     pub default: Option<Target>,
     overrides: BTreeMap<String, Target>,
@@ -93,6 +96,9 @@ impl Routes {
 
     pub fn remove(&mut self, line: Target) {
         self.profiles.remove(&line);
+        if self.profiles.is_empty() {
+            self.enhanced = false;
+        }
         if self.default == Some(line) {
             self.default = self.profiles.keys().next().copied();
         }

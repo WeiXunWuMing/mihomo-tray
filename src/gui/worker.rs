@@ -31,6 +31,7 @@ enum Command {
     RequestDiscovery(u64),
     InspectVpn,
     SetConnectionConsent(bool),
+    SetEnhanced(bool),
     Stop,
     Configure(Settings),
 }
@@ -208,6 +209,7 @@ impl VpnRequests {
 }
 
 pub struct Worker {
+    enhanced: bool,
     handle: WorkerHandle,
     thread: Option<JoinHandle<()>>,
 }
@@ -240,6 +242,7 @@ impl Worker {
             .expect("failed to start Mihomo polling worker");
         (
             Self {
+                enhanced: false,
                 handle,
                 thread: Some(thread),
             },
@@ -264,6 +267,13 @@ impl Worker {
     /// Grant or withdraw sensitive connection collection for this session only.
     pub fn set_connection_consent(&self, consent: bool) {
         self.handle.set_connection_consent(consent);
+    }
+
+    pub fn set_enhanced(&mut self, enabled: bool) {
+        if self.enhanced != enabled {
+            self.enhanced = enabled;
+            let _ = self.handle.commands.send(Command::SetEnhanced(enabled));
+        }
     }
 
     pub fn stop(&mut self) {
@@ -399,6 +409,8 @@ fn run(
     let mut settings = settings.validated();
     let mut client: Option<MihomoClient> = None;
     let mut uplink = None;
+    let mut roots = [None, None];
+    let mut sets: Option<[super::ai::mrs::Cache; 2]> = None;
     let mut traffic = crate::traffic::TrafficTracker::default();
     let mut discovery_needed = true;
     let mut discovery_requests = DiscoveryRequests::default();
@@ -458,6 +470,10 @@ fn run(
                     }
                 }
                 Ok(Command::InspectVpn) => vpn_requests.request(),
+                Ok(Command::SetEnhanced(enabled)) => {
+                    sets = enabled.then(Default::default);
+                    next_api = Instant::now();
+                }
                 Ok(Command::SetConnectionConsent(consent)) => {
                     connection_consent.store(consent, Ordering::Release);
                     // Apply either choice on the next API poll instead of
@@ -524,6 +540,11 @@ fn run(
                         vpn_requests.request();
                         continue;
                     }
+                    Ok(Command::SetEnhanced(enabled)) => {
+                        sets = enabled.then(Default::default);
+                        next_api = Instant::now();
+                        continue;
+                    }
                     Ok(Command::SetConnectionConsent(consent)) => {
                         connection_consent.store(consent, Ordering::Release);
                         next_api = Instant::now();
@@ -585,6 +606,8 @@ fn run(
                         update.traffic_points = Some(traffic.points().collect());
                     }
                     uplink = uplink_client(&report);
+                    roots = [client.as_ref(), uplink.as_ref()]
+                        .map(|c| c.and_then(|client| super::ai::mrs::directory(&report, client)));
                     super::ai::geosite::load(&mut report);
                     update.discovery = Some(report);
                 }
@@ -619,6 +642,14 @@ fn run(
                 Ok(mut snapshot) => {
                     if let Some(second) = &uplink {
                         snapshot.uplink = poll_uplink(second, &stopped, deadline);
+                    }
+                    if let Some([primary, front]) = &mut sets {
+                        if let Some(rt) = &mut snapshot.routing {
+                            primary.refresh(client, rt, roots[0].as_ref());
+                        }
+                        if let (Some(second), Some(rt)) = (&uplink, &mut snapshot.uplink) {
+                            front.refresh(second, rt, roots[1].as_ref());
+                        }
                     }
                     if stopped.load(Ordering::Acquire) {
                         break;
@@ -1041,7 +1072,7 @@ fn inspect_local_policy() {
     let mut report = discovery::discover(Some(path.into())).unwrap();
     geosite::load(&mut report);
     let client = discovery::client_for_report(&report).unwrap();
-    let snapshot = poll_api(
+    let mut snapshot = poll_api(
         &client,
         &AtomicBool::new(false),
         Instant::now() + Duration::from_secs(8),
@@ -1049,12 +1080,20 @@ fn inspect_local_policy() {
         None,
     )
     .unwrap();
+    if let Some(rt) = &mut snapshot.routing {
+        let root = super::ai::mrs::directory(&report, &client);
+        super::ai::mrs::Cache::default().refresh(&client, rt, root.as_ref());
+    }
     let upstream = uplink_client(&report).and_then(|c| {
-        poll_uplink(
+        let mut rt = poll_uplink(
             &c,
             &AtomicBool::new(false),
             Instant::now() + Duration::from_secs(3),
-        )
+        )?;
+        let root = super::ai::mrs::directory(&report, &c);
+        super::ai::mrs::Cache::default().refresh(&c, &mut rt, root.as_ref());
+        println!("VPN local rule sets verified: {}", rt.rules.sets.len());
+        Some(rt)
     });
     let vpn = Vpn::discover(&report, snapshot.routing.as_ref(), upstream.as_ref()).unwrap();
     assert!(vpn.local.controller.is_some());
@@ -1172,6 +1211,15 @@ fn inspect_local_policy() {
                     unknown.len()
                 );
                 println!("Old proxy now unknown ({}): {lost:?}", lost.len());
+                let added: Vec<_> = unknown
+                    .iter()
+                    .filter(|host| clean.enhanced_policy(host) == Some(Proxy))
+                    .collect();
+                let remaining: Vec<_> = unknown
+                    .iter()
+                    .filter(|host| clean.enhanced_policy(host).is_none())
+                    .collect();
+                println!("Enhanced candidates: {}, recovered from old: {}/{}, still unknown: {remaining:?}",added.len(),lost.iter().filter(|host|added.contains(host)).count(),lost.len());
             }
             for host in ["chatgpt.com", "api.openai.com"] {
                 let decision = solo.policy(host);

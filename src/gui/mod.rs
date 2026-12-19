@@ -9,6 +9,7 @@ mod single_instance;
 mod tray;
 mod worker;
 pub(crate) use ai::geosite::GeoSite;
+pub(crate) use ai::mrs::Set as RuleSet;
 pub use ai::system::wait_for_pac_owner;
 
 pub use app::run;

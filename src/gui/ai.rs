@@ -1,6 +1,7 @@
 //! AI routing is live only for applications connected to the Dock entry.
 mod config;
 pub(crate) mod geosite;
+pub(crate) mod mrs;
 mod policy;
 pub(super) mod relay;
 pub(super) mod system;
@@ -41,6 +42,7 @@ pub struct Page {
     manual_socks: bool,
     last_linked: Option<std::net::SocketAddr>,
     unresolved: [usize; AI_PRESETS.len()],
+    assisted: [usize; AI_PRESETS.len()],
     session: Option<system::Session>,
     system_note: Option<String>,
     confirming: Option<system::State>,
@@ -112,6 +114,7 @@ impl Page {
             if self.vpn.as_ref().and_then(owner) != vpn.as_ref().and_then(owner) {
                 self.verification.store(false, Ordering::Release);
                 self.verification = Arc::default();
+                Arc::make_mut(&mut self.saved).enhanced = false;
             }
             self.confirming = None;
             self.vpn = vpn;
@@ -124,15 +127,30 @@ impl Page {
     }
 
     fn policy(&self, host: &str) -> Option<crate::routing::RuleDisposition> {
-        let vpn = self.vpn.as_ref()?;
-        if self.trial.is_some() {
-            vpn.uplink.as_ref().ok()?.as_ref()?.rules.lookup(host, 443)
+        if let Some(trial) = &self.trial {
+            trial.policy(host, false)
         } else {
-            vpn.policy(host)
+            self.vpn.as_ref()?.policy(host)
+        }
+    }
+
+    pub(super) fn enhanced(&self) -> bool {
+        self.saved.enhanced
+    }
+
+    fn extra_policy(&self, host: &str) -> Option<crate::routing::RuleDisposition> {
+        if !self.enhanced() {
+            return None;
+        }
+        if let Some(trial) = &self.trial {
+            trial.policy(host, true)
+        } else {
+            self.vpn.as_ref()?.enhanced_policy(host)
         }
     }
 
     fn refresh_policy(&mut self) {
+        self.assisted.fill(0);
         self.unresolved = std::array::from_fn(|index| {
             if self
                 .vpn
@@ -141,11 +159,17 @@ impl Page {
             {
                 return 0;
             }
-            AI_PRESETS[index]
-                .domains
-                .iter()
-                .filter(|d| self.policy(d).is_none())
-                .count()
+            let mut unknown = 0;
+            for &d in AI_PRESETS[index].domains {
+                if self.policy(d).is_none() {
+                    match self.extra_policy(d) {
+                        Some(crate::routing::RuleDisposition::Proxy) => self.assisted[index] += 1,
+                        None => unknown += 1,
+                        _ => (),
+                    }
+                }
+            }
+            unknown
         });
     }
 
@@ -165,6 +189,8 @@ impl Page {
         self.refresh_policy();
         self.bind_error = None;
         if self.saved.profiles.is_empty() {
+            self.verification.store(false, Ordering::Release);
+            self.verification = Arc::default();
             self.relay = None;
             self.runtime = None;
         } else if let Some(relay) = self.relay.as_ref().filter(|r| r.running()) {
@@ -223,8 +249,23 @@ impl Page {
         if !allowed {
             // A later opt-in must not authorize work started before revocation.
             self.verification = Arc::default();
+            Arc::make_mut(&mut self.saved).enhanced = false;
             self.sync_relay();
         }
+    }
+
+    fn set_enhanced(&mut self, enabled: bool) {
+        let allowed = self.verification.load(Ordering::Acquire);
+        if enabled && (!allowed || self.saved.default.is_none() || self.trial.is_some()) {
+            return;
+        }
+        if !enabled {
+            // Retire the old permission for in-flight verification as well.
+            self.verification.store(false, Ordering::Release);
+            self.verification = Arc::new(AtomicBool::new(allowed));
+        }
+        Arc::make_mut(&mut self.saved).enhanced = enabled;
+        self.sync_relay();
     }
 
     fn choose_vpn(&mut self, ui: &mut Ui, data: &AppData) {
@@ -416,7 +457,7 @@ impl Page {
                 } else if self.saved.default.is_some() {
                     ui.weak("切换即保存，对新连接生效");
                 }
-                ui.menu_button("分流依据", |ui| {
+                ui.menu_button(if self.enhanced() {"增强分流 · 开"} else {"分流设置"}, |ui| {
                     ui.set_width(326.0);
                     let api = data.api.as_ref().filter(|api| api.error.is_none());
                     let hop = self.vpn.as_ref().and_then(|v| v.first().ok());
@@ -430,8 +471,8 @@ impl Page {
                         ui.label(format!("VPN · {} · TUN {}", super::app::mode_label(&rt.mode), super::app::tun_label(rt.tun_enabled)));
                         if rt.mode.eq_ignore_ascii_case("global") {
                             ui.weak("全局模式由 GLOBAL 组决定出口，不逐条匹配规则。");
-                        } else if rt.mode.eq_ignore_ascii_case("rule") && rt.rules.available {
-                            ui.weak(format!("VPN 有 {} 条启用的规则，按顺序判断。直连沿用原线路，拒绝或无法判断时暂停双跳。", rt.rules.active.len()));
+                        } else if rt.mode.eq_ignore_ascii_case("rule") && rt.rules.available && rt.rules.invalid_entries==0 {
+                            ui.weak(format!("VPN 有 {} 条启用规则。明确直连沿用原线路，拒绝或无法判断时暂停双跳。", rt.rules.active.len()));
                         } else {
                             ui.weak("无法读取当前模式的规则，双跳暂停。");
                         }
@@ -440,6 +481,25 @@ impl Page {
                         ui.weak("Dock 把二级地址交给本机代理，无法确认 VPN 是否用节点连接它。");
                     } else {
                         ui.label("暂无可用的 VPN 分流信息");
+                    }
+                    let eligible=rt.filter(|r|r.mode.eq_ignore_ascii_case("rule") && r.rules.available && r.rules.invalid_entries==0);
+                    if eligible.is_some() || self.enhanced(){
+                        ui.separator();
+                        let mut enabled=self.enhanced();
+                        let ready=self.saved.default.is_some() && self.verification.load(Ordering::Acquire) && self.trial.is_none();
+                        if ui.add_enabled(ready || enabled,egui::Checkbox::new(&mut enabled,"增强分流 · 仅本次运行")).changed(){
+                            self.set_enhanced(enabled);
+                        }
+                        ui.weak("读取本机规则集。对已选二跳的 AI 域名，若只剩可能直连的 IP 规则且后续走代理，优先用所选线路。每次双跳先核验 VPN 节点。");
+                        if let Some(rt)=eligible {
+                            if enabled {
+                                ui.weak(format!("已核对 {} 个本机规则集。仅对新连接生效。",rt.rules.sets.len()));
+                            }else if !ready{
+                                ui.weak("先保存线路、允许核验双跳，并在试用前开启。");
+                            }
+                        }else{
+                            ui.weak("当前无法使用增强分流，仍可取消勾选。");
+                        }
                     }
                     ui.separator();
                     ui.weak("VPN 可通过 TUN 虚拟网卡接收流量。只有进入 Dock 的 AI 域名连接才可追加第二跳。悬停服务名可查看域名和判定。");
@@ -493,16 +553,20 @@ impl Page {
                                     .on_hover_ui(|ui| {
                                         ui.label(service.note);
                                         for domain in service.domains {
-                                            let status = match self.policy(domain) {
+                                            let original=self.policy(domain);
+                                            let extra=original.is_none() && current!=Target::LocalDefault;
+                                            let status = match original.or_else(||extra.then(||self.extra_policy(domain)).flatten()) {
                                                 Some(crate::routing::RuleDisposition::Direct) => {
                                                     "本机直连"
                                                 }
                                                 Some(crate::routing::RuleDisposition::Reject) => {
                                                     "本机拒绝"
                                                 }
+                                                Some(crate::routing::RuleDisposition::Proxy) if extra => "增强分流 · 需核验节点",
                                                 Some(crate::routing::RuleDisposition::Proxy) => {
                                                     "本机代理"
                                                 }
+                                                None if current==Target::LocalDefault && self.vpn.is_some()=> "沿用本机线路",
                                                 None if self.vpn.as_ref().is_some_and(|v| {
                                                     v.local.controller.is_some()
                                                 }) =>
@@ -516,6 +580,10 @@ impl Page {
                                         }
                                     });
                                 let unknown = self.unresolved[index];
+                                if current!=Target::LocalDefault && self.assisted[index]>0 {
+                                    ui.colored_label(ui.visuals().hyperlink_color,format!("增强 {}",self.assisted[index]))
+                                        .on_hover_text("这些域名使用增强规则。悬停服务名查看详情。");
+                                }
                                 if current != Target::LocalDefault && unknown > 0 {
                                     let label = if unknown == service.domains.len() { "待判定" } else { "部分待判定" };
                                     ui.colored_label(ui.visuals().warn_fg_color, label)
@@ -1064,7 +1132,8 @@ impl Page {
                                 (true, None) => " · 已核验 VPN 节点".into(),
                                 _ => String::new(),
                             };
-                            let route = format!("{entry}{via} → {}{proof}", hit.service);
+                            let source = if hit.enhanced { "增强 · " } else { "" };
+                            let route = format!("{source}{entry}{via} → {}{proof}", hit.service);
                             ui.add(egui::Label::new(&route).truncate())
                                 .on_hover_text(route);
                         }

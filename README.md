@@ -12,7 +12,7 @@
 
 1. 开启 VPN 的本机代理，点「重新检测」。自动识别不到时，点「指定入口」。若显示「填入 Windows 代理」，点击即可填入本机 HTTP 端口。也可选择 HTTP 或 SOCKS5，填写 VPN 在 `127.0.0.1` 上的端口，核对进程名再确认。只支持无需认证的本机入口。手动指定仅本次运行有效，端口换了进程会暂停分流。首次打开两张卡片均为空，开机启动默认关闭。
 2. 在 ISP 或住宅代理卡片选择协议，填写代理地址和端口。需要认证时再填写服务商提供的代理用户名和密码，免认证时两项都留空。「测延迟」通过本机代理尝试建立到 `api.openai.com:443` 的隧道。只有点「保存」才会写入代理配置。
-3. 先保存的线路成为全部 18 个 AI 服务的默认值。再添加另一条不会覆盖已有选择。例如先保存 ISP，再保存住宅，然后在 Google Gemini / AI Studio 一行点「住宅」。服务选择立即保存，对新连接生效。可以随时选回「本机代理」跳过第二跳。
+3. 先保存的线路成为全部 21 个 AI 服务的默认值。再添加另一条不会覆盖已有选择。例如先保存 ISP，再保存住宅，然后在 Google Gemini / AI Studio 一行点「住宅」。服务选择立即保存，对新连接生效。可以随时选回「本机代理」跳过第二跳。升级后新增服务沿用已保存的默认线路。
 4. 常规使用时，可点「系统接入」再「确认开启」，也可点「打开分流窗口」使用独立 Edge，或把「复制入口」得到的 `http://127.0.0.1:17893` 填入应用的 **HTTPS 代理**。独立窗口使用自己的浏览器资料，退出工具或移除最后一条代理后，请取消应用内的代理设置。
 5. 底部只在内存中保留对应入口最近一条 AI 隧道的线路、耗时和结果。核验成功时优先显示本次连接的实际节点名，部分看起来像凭据、地址或过长的名字会省略。取消授权会清空记录并关闭试用。已启用的系统接入保持开启，需要核验的双跳将暂停，避免绕开指定线路。可手动关闭系统接入。失败时悬停查看原因。没有周期性访问 AI 站点。
 
@@ -38,7 +38,7 @@ VPN 暂时离线时，只要系统入口设置未变且分流服务仍在运行�
 ### TUN 和分流规则分别控制什么
 
 - VPN 的 [TUN 虚拟网卡](https://wiki.metacubex.one/config/inbound/tun/)可通过自动路由接收系统流量。它本身无法保证流量进入 Dock 或通过 ISP。Dock 不修改 TUN、DNS 或路由表。在「运行概览」查看主内核和前置 VPN 分别上报的状态。未上报时显示未知。
-- 首页「分流依据」显示本次使用的 VPN 模式、TUN 状态和启用的规则数。规则模式从上到下判断，全局模式看 GLOBAL 组，直连模式暂停双跳。悬停服务名可查看各域名的判定。诊断页中的 YAML 草稿不会改变运行规则。
+- 首页「分流设置」显示本次使用的 VPN 模式、TUN 状态和启用的规则数。规则模式从上到下判断，全局模式看 GLOBAL 组，直连模式暂停双跳。悬停服务名可查看各域名的判定。诊断页中的 YAML 草稿不会改变运行规则。
 - 普通 VPN 缺少可读控制器时，Dock 直接按 AI 服务选择请求对应的二级地址。此时无法预判 VPN 是否会将 AI 域名直连，也无法证明二级地址确实经过 VPN 节点。请核对 VPN 自己的选路，特别是 ISP 或住宅代理地址。
 
 ### 哪些流量会经过第二跳
@@ -50,6 +50,16 @@ VPN 暂时离线时，只要系统入口设置未变且分流服务仍在运行�
 - 非 AI 域名和[已列出的下载域名](src/presets.rs)在系统接入时保持原有路径，在显式应用入口时交给本机 VPN。不会解密 HTTPS，因此同一域名下无法按路径区分下载和对话。[OpenAI 文件上传](https://help.openai.com/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps)使用的 `files.oaiusercontent.com` 保留在 OpenAI 规则内。悬停服务名可查看覆盖域名。
 - 分流配置单独用 Windows DPAPI 加密写入 `%APPDATA%\MihomoDock\ai-routes.dat`。HTTP Basic 和 SOCKS5 用户名密码认证自身不提供传输加密，请使用可信链路。本机入口仅监听回环地址，本机其他进程也可使用。
 - 「高级与诊断」中的 YAML 草稿独立保存，不改变当前分流，也不包含代理凭据。
+
+### 部分域名待判定时
+
+默认保持 VPN 的规则顺序。如果某些服务仍显示「待判定」，先保存 ISP 或住宅代理，勾选「允许读连接表核验双跳」，再从「分流设置」打开「增强分流 · 仅本次运行」。在迁移期间，请在「试用单 VPN」之前打开。服务旁的「增强」数字表示可用增强规则处理的预设域名数量。实际请求仍要通过节点核验。
+
+1. Dock 只读核对本机 Mihomo 的规则集。域名明确要求直连时交回 VPN，拒绝时拦截。规则集缺失、过期、无法解析、可能命中 IP 拒绝规则时均暂停相应双跳。
+2. 对选了二跳的预设 AI 域名，仅处理 HTTPS CONNECT 443。若只剩 IP 直连的不确定性，且后续明确命中代理，允许按域名优先。**这可能使原本按目标 IP 直连的请求走二跳**。不会为了判定而在本机解析目标域名。已列出的 19 个下载域名保留原线路，`oaistatsig.com` 不享受增强例外。
+3. 增强模式不会放宽对 ISP 或住宅代理地址的检查。每次双跳须先核对实际 VPN 节点，核验的是到二级代理的连接。仅凭这项核验无法确认最终网站可用或出口 IP。关闭增强后，新连接立即恢复原判定，已建立的常规隧道可继续使用。撤回授权或退出会清除开关。
+
+只在开启增强后读取本地控制器的 `/providers/rules`。WMSXWD 按控制器进程识别其数据目录。其他可识别的 Mihomo 客户端需要本机配置明确声明同目录的同名 `file` 规则集。按顺序检查前 8 条 RULE-SET 引用，比对名称、类型、条数和修改时间。仅支持 [MRS v1](https://github.com/MetaCubeX/mihomo/blob/v1.19.33/rules/provider/mrs_reader.go) 的 [Domain](https://github.com/MetaCubeX/mihomo/blob/v1.19.33/component/trie/domain_set.go) 与 [IPCIDR](https://github.com/MetaCubeX/mihomo/blob/v1.19.33/component/cidr/ipcidr_set_bin.go)，单文件最多 4 MiB，解压后最多 8 MiB。文件元数据一致仍无法保证与内核内存中的内容完全相同。遇到无法确定的单标签通配分支时停止推断。
 
 ### 仅迁移时使用旧托盘
 
@@ -70,7 +80,7 @@ VPN 暂时离线时，只要系统入口设置未变且分流服务仍在运行�
 
 建议由一个主内核维护基础规则。保留入口、防回环、拒绝和局域网规则，给二级代理地址指定前置 VPN 节点。Dock 保存各 AI 服务的出口偏好。不要在两个客户端里再各装一套完整模板。若下游 VPN 客户端也启用了分流，仍需确认它怎样处理二级代理地址。
 
-- [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat) 提供 Mihomo 的 GEOSITE 数据和 MRS 分类，适合已有 Mihomo 的环境。
+- [MetaCubeX AI 分类](https://github.com/MetaCubeX/meta-rules-dat/blob/meta/geo/geosite/category-ai-%21cn.list) 和 v2fly 的 [Windsurf](https://github.com/v2fly/domain-list-community/blob/master/data/windsurf)、[JetBrains AI](https://github.com/v2fly/domain-list-community/blob/master/data/jetbrains-ai)、[ElevenLabs](https://github.com/v2fly/domain-list-community/blob/master/data/elevenlabs) 用于核对服务专用域名。预设保留独立的下载例外，未纳入通用登录、支付或整段共享 CDN。
 - [Loyalsoldier/clash-rules](https://github.com/Loyalsoldier/clash-rules) 可按需选用 private、direct、proxy 等独立集合。
 - [blackmatrix7 OpenAI 清单](https://github.com/blackmatrix7/ios_rule_script/blob/master/rule/Clash/OpenAI/OpenAI.list) 可用于人工检查服务域名。要单独核对下载、静态资源、登录及共用 CDN。
 
@@ -176,7 +186,7 @@ E:\codex-workspaces\mihomo-tray\target\release\mihomo-dock.exe --minimized
 - 有效规则列表与配置声明的监听地址；
 - 默认折叠的采样连接路由，以及按需查询的 Windows VPN / 分流清单。
 
-规则草稿支持 18 个静态 AI 服务预设和自定义纯域名。新规则默认禁用；每条规则选择本机默认代理、ISP 或住宅代理。只有运行时已加载且可解析到可用成员的上游才可选择；未加载、禁用、特殊出站、循环组和不可用组不会被当作可用上游。
+规则草稿支持 21 个静态 AI 服务预设和自定义纯域名。新规则默认禁用。每条规则选择本机默认代理、ISP 或住宅代理。只有运行时已加载且可解析到可用成员的上游才可选择。未加载、禁用、特殊出站、循环组和不可用组不会被当作可用上游。
 
 本机默认代理还要求监听表证明选中代理与提供运行时清单的已认证控制器监听属于同一个非零 PID；缺失或多义证据时不会提供该选项。监听链路先比较规范化 IP，等价 IPv6 写法可以匹配，通配地址只作用于同地址族。控制器排除也保留地址族，不会仅因端口相同就删除另一族中的有效代理。
 

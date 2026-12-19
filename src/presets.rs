@@ -23,7 +23,7 @@ pub struct PresetService {
 /// Date-based catalog revision in `YYYY-MM-DD.N` form.
 ///
 /// Increment `N` when the curated metadata changes on the same date.
-pub const PRESET_VERSION: &str = "2026-12-18.3";
+pub const PRESET_VERSION: &str = "2026-12-19.1";
 
 /// Dedicated file, model and installer hosts keep the VPN's original route.
 /// shortcut: CONNECT hides URL paths, revisit for clients with URL-level routing.
@@ -40,6 +40,8 @@ pub const DOWNLOADS: &[&str] = &[
     "downloads.cursor.com",
     "download.cursor.sh",
     "downloads.cursor.sh",
+    "download.windsurf.com",
+    "downloads.windsurf.com",
     "cdn-lfs.huggingface.co",
     "cdn-lfs.hf.co",
     "cdn-lfs-us-1.hf.co",
@@ -76,6 +78,7 @@ pub const AI_PRESETS: &[PresetService] = &[
             "searchgpt.com",
             "cdn.openaimerge.com",
             "chatgpt.livekit.cloud",
+            "openai.com.cdn.cloudflare.net",
         ],
         note: "ChatGPT 与 OpenAI API",
     },
@@ -91,6 +94,7 @@ pub const AI_PRESETS: &[PresetService] = &[
             "claude.app",
             "claude.dev",
             "claude.site",
+            "claude.new",
             "claudemcpcontent.com",
             "claudemcpclient.com",
         ],
@@ -149,7 +153,7 @@ pub const AI_PRESETS: &[PresetService] = &[
     PresetService {
         id: "microsoft-copilot",
         label: "Microsoft Copilot",
-        domains: &["copilot.microsoft.com"],
+        domains: &["copilot.microsoft.com", "copilot.cloud.microsoft"],
         note: "微软 Copilot 网页与对话",
     },
     PresetService {
@@ -233,13 +237,17 @@ pub const AI_PRESETS: &[PresetService] = &[
     PresetService {
         id: "elevenlabs",
         label: "ElevenLabs",
-        domains: &["elevenlabs.io"],
+        domains: &[
+            "elevenlabs.io",
+            "elevenlabs.com",
+            "elevenlabsusercontent.com",
+        ],
         note: "语音合成与音频",
     },
     PresetService {
         id: "suno",
         label: "Suno",
-        domains: &["suno.com"],
+        domains: &["suno.com", "suno.ai"],
         note: "音乐生成与创作",
     },
     PresetService {
@@ -247,6 +255,24 @@ pub const AI_PRESETS: &[PresetService] = &[
         label: "Runway",
         domains: &["runwayml.com"],
         note: "视频生成与编辑",
+    },
+    PresetService {
+        id: "groq",
+        label: "Groq",
+        domains: &["groq.com"],
+        note: "Groq API 与控制台",
+    },
+    PresetService {
+        id: "windsurf",
+        label: "Windsurf",
+        domains: &["windsurf.com", "codeium.com"],
+        note: "Windsurf 与 Codeium，构建及下载站点沿用原线路",
+    },
+    PresetService {
+        id: "jetbrains-ai",
+        label: "JetBrains AI",
+        domains: &["jetbrains.ai", "grazie.ai", "grazie.aws.intellij.net"],
+        note: "JetBrains AI Assistant 与 Grazie",
     },
 ];
 
@@ -398,6 +424,10 @@ mod tests {
             ("elevenlabs.io", "elevenlabs"),
             ("suno.com", "suno"),
             ("runwayml.com", "runway"),
+            ("api.groq.com", "groq"),
+            ("server.codeium.com", "windsurf"),
+            ("grazie.aws.intellij.net", "jetbrains-ai"),
+            ("chat.openai.com.cdn.cloudflare.net", "openai"),
         ];
 
         for (domain, expected_id) in cases {
@@ -439,6 +469,15 @@ mod tests {
             "suno.com.evil.test",
             "notrunwayml.com",
             "runwayml.com.evil.test",
+            "grok.com.evil.org",
+            "notgroq.com",
+            "codeiumdata.com",
+            "windsurf.build",
+            "jetbrains.com",
+            "unrelated.cdn.cloudflare.net",
+            "auth0.com",
+            "stripe.com",
+            "browser-intake-datadoghq.com",
             "https://openai.com",
             "openai.com:443",
             "*.openai.com",

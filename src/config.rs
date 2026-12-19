@@ -88,6 +88,8 @@ pub struct ProxyGroupConfig {
 pub struct ProviderConfig {
     #[serde(rename = "type")]
     pub kind: String,
+    #[cfg(all(windows, feature = "gui"))]
+    pub path: Option<String>,
     pub disable: Option<bool>,
     pub disabled: Option<bool>,
     #[serde(rename = "dialer-proxy")]
