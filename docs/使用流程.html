@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Mihomo 控制中心使用流程</title>
+  <style>
+    :root{--bg:#f5f7fb;--card:#fff;--ink:#172033;--muted:#64748b;--line:#dbe3ef;--blue:#2563eb;--blue-soft:#eff6ff;--green:#15803d;--orange:#b45309;--radius:16px;font-family:Inter,"Microsoft YaHei",system-ui,sans-serif}
+    *{box-sizing:border-box}body{margin:0;color:var(--ink);background:transparent}.page{max-width:1100px;margin:auto;padding:20px;background:var(--bg);border-radius:20px}.eyebrow{color:var(--blue);font-weight:700;font-size:13px;letter-spacing:.08em}.title{font-size:28px;font-weight:800;margin:6px 0}.lead{color:var(--muted);margin:0 0 18px;line-height:1.6}.flow{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;align-items:stretch}.step{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px;position:relative;min-height:150px}.step:not(:last-child)::after{content:"→";position:absolute;right:-18px;top:56px;color:var(--blue);font-size:24px;font-weight:700;z-index:2}.num{display:inline-flex;width:26px;height:26px;border-radius:50%;background:var(--blue);color:#fff;align-items:center;justify-content:center;font-weight:800}.step h3{font-size:15px;margin:10px 0 5px}.step p{font-size:12px;color:var(--muted);line-height:1.5;margin:0}.section{margin-top:18px;display:grid;grid-template-columns:1.15fr .85fr;gap:14px}.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px}.card h2{font-size:17px;margin:0 0 12px}.path{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0}.node{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:#fff;font-weight:700;font-size:13px}.node.vpn{background:#f8fafc}.node.isp{background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8}.node.home{background:#fff7ed;border-color:#fed7aa;color:#c2410c}.arrow{color:var(--blue);font-weight:800}.note{background:var(--blue-soft);border-left:3px solid var(--blue);padding:10px 12px;border-radius:8px;color:#1e3a8a;font-size:12px;line-height:1.55}.fallback{margin-top:10px;color:var(--muted);font-size:12px}.settings{display:grid;grid-template-columns:repeat(2,1fr);gap:9px}.setting{border:1px solid var(--line);border-radius:11px;padding:10px}.setting strong{display:block;font-size:13px}.setting span{display:block;color:var(--muted);font-size:12px;line-height:1.45;margin-top:4px}.badge{display:inline-block;border-radius:999px;padding:2px 8px;background:#dcfce7;color:var(--green);font-size:11px;font-weight:700;margin-left:5px}.warn{background:#fff7ed;border-left-color:#f59e0b;color:#92400e}.footer{margin-top:14px;color:var(--muted);font-size:12px;line-height:1.6}@media(max-width:800px){.flow{grid-template-columns:1fr}.step{min-height:auto}.step:not(:last-child)::after{content:"↓";right:auto;left:50%;top:auto;bottom:-23px}.section{grid-template-columns:1fr}.settings{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+<main class="page">
+  <div class="eyebrow">MIHOMO CONTROL CENTER</div>
+  <div class="title">从安装到 AI 双跳，只需要这一条流程</div>
+  <p class="lead">第一次使用先导入自己的 WMSXWD 订阅，再在 Zashboard 右下角“设置”里填写 ISP 或住宅代理。两类代理都可以不填，未配置时只使用 VPN 节点。</p>
+  <section class="flow">
+    <article class="step"><span class="num">1</span><h3>解压安装包</h3><p>放到自己的本地 NTFS 文件夹。不要放在网盘或公共目录。</p></article>
+    <article class="step"><span class="num">2</span><h3>启动代理</h3><p>双击 Start.cmd。它启动本工具自己的 Mihomo，默认不改系统代理。</p></article>
+    <article class="step"><span class="num">3</span><h3>打开面板</h3><p>双击 Panel.cmd，连接 127.0.0.1:19091，进入 Zashboard。</p></article>
+    <article class="step"><span class="num">4</span><h3>导入订阅</h3><p>设置 → 订阅导入 → 选择 WMSXWD 专用订阅 → 粘贴 HTTPS 地址 → 导入。</p></article>
+    <article class="step"><span class="num">5</span><h3>填写二跳代理</h3><p>设置 → ISP / 住宅代理 → 填四项信息 → 选择 HTTP 或 SOCKS5 → 保存。</p></article>
+  </section>
+  <section class="section">
+    <article class="card">
+      <h2>访问 AI 时的实际链路</h2>
+      <div class="path"><div class="node">应用 / 浏览器</div><div class="arrow">→</div><div class="node vpn">本机 VPN 节点</div><div class="arrow">→</div><div class="node isp">ISP 或住宅代理</div><div class="arrow">→</div><div class="node">OpenAI / Gemini</div></div>
+      <div class="note"><b>关键点</b> ISP 或住宅代理不是替代 VPN。它是叠加在 VPN 后面的第二跳。VPN 负责先把连接送到代理出口，ISP / 住宅代理负责最后访问 AI 网站时使用的出口 IP。</div>
+      <div class="fallback">没有填写 ISP / 住宅代理时：应用 → 本机 VPN 节点 → AI。下载域名仍按模板走 VPN 单跳。</div>
+    </article>
+    <article class="card">
+      <h2>设置里的几个开关</h2>
+      <div class="settings">
+        <div class="setting"><strong>代理服务 <span class="badge">建议先开</span></strong><span>启动或停止本工具 Mihomo，不会操作其他 VPN。</span></div>
+        <div class="setting"><strong>开机自启</strong><span>写入当前 Windows 用户启动项，重启后自动启动。</span></div>
+        <div class="setting"><strong>Windows 系统代理</strong><span>开启后让 WinINet 应用使用 127.0.0.1:17901，关闭时恢复原设置。</span></div>
+        <div class="setting"><strong>流量统计</strong><span>只读采样连接表，收集未命中域名，不自动改规则。</span></div>
+      </div>
+    </article>
+  </section>
+  <section class="section">
+    <article class="card">
+      <h2>ISP / 住宅代理怎么填</h2>
+      <div class="settings">
+        <div class="setting"><strong>代理类型</strong><span>选择 ISP 或 住宅。两者可以分别保存。</span></div>
+        <div class="setting"><strong>协议</strong><span>服务商给 HTTP 就选 HTTP，给 SOCKS5 就选 SOCKS5。</span></div>
+        <div class="setting"><strong>地址 + 端口</strong><span>例如 proxy.example.com 和 12323，不要把协议写进地址。</span></div>
+        <div class="setting"><strong>用户名 + 密码</strong><span>填写服务商提供的认证信息，保存后写入本机 private/config.yaml。</span></div>
+      </div>
+    </article>
+    <article class="card">
+      <h2>专业人员入口</h2>
+      <div class="note warn"><b>设置 → config.yaml</b><br>可以读取完整配置，修改后先用官方内核校验。代理运行时禁止覆盖配置，保存后重新启动才会生效。</div>
+      <p class="footer">面板只是简化入口。需要高级规则、节点组或监听器时，可以直接编辑 YAML。请不要把包含节点凭据的配置文件发给他人。</p>
+    </article>
+  </section>
+</main>
+</body>
+</html>
