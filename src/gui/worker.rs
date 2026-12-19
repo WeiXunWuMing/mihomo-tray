@@ -1141,6 +1141,38 @@ fn inspect_local_policy() {
             let solo = Vpn::discover(&report, upstream.as_ref(), None).unwrap();
             assert_eq!(solo.local.address, front.address);
             assert!(matches!(solo.uplink, Ok(None)));
+            if stopped {
+                use crate::routing::RuleDisposition::Proxy;
+                // Compare preset policy with the old controller and its YAML both gone.
+                report.config_routing = Default::default();
+                report.config_path = None;
+                report.configured_controller = None;
+                let clean = Vpn::discover(&report, upstream.as_ref(), None).unwrap();
+                assert_eq!(clean.local.address, front.address);
+                assert!(matches!(clean.uplink, Ok(None)));
+                let mut total = 0;
+                let mut proxied = 0;
+                let mut unknown = Vec::new();
+                let mut lost = Vec::new();
+                for host in crate::presets::AI_PRESETS.iter().flat_map(|s| s.domains) {
+                    total += 1;
+                    let action = clean.policy(host);
+                    assert_eq!(action, front.rules.lookup(host, 443), "{host}");
+                    if action == Some(Proxy) {
+                        proxied += 1;
+                    } else if action.is_none() {
+                        unknown.push(*host);
+                        if vpn.local.rules.lookup(host, 443) == Some(Proxy) {
+                            lost.push(*host);
+                        }
+                    }
+                }
+                println!(
+                    "VPN only: {proxied}/{total} proxy, {} unknown: {unknown:?}",
+                    unknown.len()
+                );
+                println!("Old proxy now unknown ({}): {lost:?}", lost.len());
+            }
             for host in ["chatgpt.com", "api.openai.com"] {
                 let decision = solo.policy(host);
                 assert_eq!(decision, front.rules.lookup(host, 443));

@@ -4,6 +4,17 @@
 
 本记录区分**已通过的源码与构建检查**和**尚未执行的真实 GUI 运行验收**。源码通过测试不代表当前发布构建已经完成运行验收；旧版运行结果也不能替代新版验收。
 
+## WMSXWD 与真实 SOCKS5 ISP 的隔离验收（2026-12-19）
+
+**ChatGPT 的主要 HTTPS 链路通过。整机暂时保留旧托盘。** 基于 `0f36d72` 的转发代码，在独立测试进程中使用临时回环入口。仅在内存中模拟 Windows 已指向 WMSXWD，移除旧内核和旧配置的选路信息。原 ISP 仅用作本次测试的第二跳，未保存进 Dock。旧入口单独用作出口对照。
+
+- 每次双跳均先在 WMSXWD 连接表中核对本次套接字的节点，再进行 ISP 认证。新旧入口访问 ChatGPT 的出口回显相同，且匹配配置的 ISP 地址。新版访问首页返回 200，未带密钥访问 `/v1/models` 返回 401。另用 .NET 客户端复测 ChatGPT，核验和出口均通过。
+- WinHTTP 对临时 PAC 求值，测试客户端显式使用返回的代理。`chatgpt.com`、`api.openai.com`、`auth.openai.com`、`cdn.oaistatic.com`、`files.oaiusercontent.com` 的 `/cdn-cgi/trace` 均通过 TLS，返回 200 并回显 ISP 地址。17 个下载域名及普通站点样例均选回 WMSXWD，仅检查选路，未下载文件。
+- 只读对比 91 个预设域名后缀，单用 WMSXWD 可确认 57 个走代理，另有 34 个无法判定，其中 17 个在旧内核中判定为代理。这个数字反映 Dock 的判定能力，不能推断 VPN 实际会如何处理未知域名。选择 ISP 后，实测 `cursor.com`、`grok.com`、`sora.com` 和 `chatgpt.livekit.cloud` 的 CONNECT 均被本地入口以 502 拦截。此环境下撤回核验授权后，ChatGPT 同样被拦截。
+- 两层内核保持规则模式，TUN 均关闭。Windows 手动代理仍使用旧入口，多个应用仍连接该端口。未改系统设置、停旧服务、操作 GUI、使用登录态或调用模型。跨应用切换、VPN 重连和旧入口退出后的恢复仍待验收。旧入口的通用 SOCKS、UDP 和其他附加监听也不在 Dock 的 HTTPS 转发范围内。
+
+已移除临时公网探测代码。[只读验收](MIGRATION.md#开发验收)可重复核对预设规则差异和 Windows 选路，不会发起上述公网请求。
+
 ## 普通 VPN 的 Windows 系统接入（2026-12-19）
 
 - WinHTTP 对临时回环 PAC 求值。验证两套原有 HTTP 手动代理及 Windows 原本无代理、另选 HTTP 或 SOCKS5 入口的情形。覆盖预设 AI 域名、下载清单、普通站点、相似域名、不同端口、内网和 IPv6 回环绕过。断言 Windows 返回的代理类型和地址，未向被测域名发送请求。
