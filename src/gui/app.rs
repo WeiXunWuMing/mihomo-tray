@@ -1075,10 +1075,18 @@ impl DockApp {
                 .map(|controller| controller.endpoint.to_string())
                 .unwrap_or_else(|| "未发现".to_owned());
             property_row(ui, "控制器", &controller);
+            if let Some(api) = self.data.api.as_ref().filter(|a| a.error.is_none()) {
+                property_row(ui, "当前内核 TUN", tun_label(api.tun_enabled));
+                if let Some(front) = &api.uplink {
+                    property_row(ui, "前置 VPN TUN", tun_label(front.tun_enabled));
+                }
+            }
             ui.label(
-                RichText::new("系统接入可在 AI 分流页开启。不会修改 TUN。")
-                    .weak()
-                    .small(),
+                RichText::new(
+                    "TUN 让 VPN 通过虚拟网卡接收流量。Dock 仅读取状态，AI 分流需单独接入。",
+                )
+                .weak()
+                .small(),
             );
             if let Some(error) = self
                 .data
@@ -1556,6 +1564,14 @@ fn write_new_yaml(path: &Path, yaml: &str) -> std::io::Result<()> {
         .create_new(true)
         .open(path)?;
     file.write_all(yaml.as_bytes())
+}
+
+pub(super) fn tun_label(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "已开启",
+        Some(false) => "已关闭",
+        None => "未知",
+    }
 }
 
 pub(super) fn mode_label(mode: &str) -> &str {

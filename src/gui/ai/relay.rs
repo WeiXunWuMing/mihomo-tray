@@ -1016,8 +1016,19 @@ mod tests {
             ..Default::default()
         };
         assert!(Vpn::discover(&report, None, None).is_none());
+        report.system_proxy.enabled = true;
+        report.system_proxy.endpoint = Some(Endpoint::local(listener.port));
+        report.system_proxy.protocol = Some(ProxyProtocol::Http);
+        assert_eq!(
+            super::super::windows_http_port(&report),
+            Some(listener.port)
+        );
+        report.system_proxy.protocol = None;
+        assert_eq!(super::super::windows_http_port(&report), None);
+        report.system_proxy = Default::default();
         for socks in [false, true] {
             let vpn = Vpn::manual(&report, listener.port, socks).unwrap();
+            assert!(super::super::system::Session::eligible(&vpn.local));
             assert_eq!(vpn.first().unwrap().socks5, socks);
             assert!(vpn.local.controller.is_none() && matches!(vpn.uplink, Ok(None)));
             assert_eq!(vpn.policy("chatgpt.com"), None);
@@ -1135,6 +1146,27 @@ mod tests {
         );
         inventory.mode = "direct".into();
         assert!(Vpn::discover(&report, Some(&inventory), None).is_none());
+        inventory.mode = "global".into();
+        for (selected, allowed) in [
+            ("PROXY", true),
+            ("DIRECT", false),
+            ("REJECT", false),
+            ("missing", false),
+        ] {
+            inventory.definitions =
+                crate::routing::definitions_from_proxies(&serde_json::json!({"proxies":{
+                    "GLOBAL":{"type":"Selector", "now":selected, "all":["PROXY","DIRECT","REJECT"]},
+                    "PROXY":{"type":"Http"}
+                }}));
+            for tun in [Some(true), Some(false), None] {
+                inventory.tun_enabled = tun;
+                let active = Vpn::discover(&report, Some(&inventory), None);
+                assert_eq!(active.is_some(), allowed);
+                if let Some(vpn) = active {
+                    assert_eq!(vpn.policy("www.openai.com"), Some(RuleDisposition::Proxy));
+                }
+            }
+        }
         inventory.mode = "rule".into();
         report.selected_protocol = None;
         assert!(Vpn::discover(&report, Some(&inventory), None).is_none());
@@ -1576,6 +1608,13 @@ proxy-groups:
         let normal = page.relay.as_ref().unwrap();
         assert!(normal.running());
         normal.with_hit(|hit| assert!(hit.is_none()));
+        let mut plain = vpn("127.0.0.1:43210".parse().unwrap(), true);
+        plain.local.pid = 99333;
+        page.vpn = Some(plain);
+        page.confirming = Some(Default::default());
+        let buttons = screen(&mut page);
+        assert!(buttons.iter().any(|s| s == "确认开启"));
+        assert!(!buttons.iter().any(|s| s == "试用单 VPN"));
     }
 
     #[test]

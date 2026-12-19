@@ -82,7 +82,7 @@ impl WorkerHandle {
 pub struct ApiSnapshot {
     pub version: String,
     pub mode: String,
-    pub tun_enabled: bool,
+    pub tun_enabled: Option<bool>,
     pub groups: Vec<crate::discovery::GroupInfo>,
     pub node_names: Vec<String>,
     pub active_connections: Option<u64>,
@@ -101,7 +101,7 @@ impl ApiSnapshot {
         Self {
             version: "未知".to_owned(),
             mode: "未知".to_owned(),
-            tun_enabled: false,
+            tun_enabled: None,
             groups: Vec::new(),
             node_names: Vec::new(),
             active_connections: None,
@@ -813,6 +813,7 @@ fn runtime_snapshot(
         ..Default::default()
     };
     if let Some(configs) = configs {
+        runtime_routing.tun_enabled = configs["tun"]["enable"].as_bool();
         for (key, name) in [
             ("mixed-port", "DEFAULT-MIXED"),
             ("port", "DEFAULT-HTTP"),
@@ -937,9 +938,9 @@ fn poll_api(
     }
     let mut runtime_routing =
         runtime_snapshot(client, configs.as_ref(), proxies.as_ref(), rules.as_ref());
-    if let Some(configs) = configs {
+    if configs.is_some() {
         snapshot.mode = runtime_routing.mode.clone();
-        snapshot.tun_enabled = configs["tun"]["enable"].as_bool().unwrap_or(false);
+        snapshot.tun_enabled = runtime_routing.tun_enabled;
     }
 
     if let Some(proxies) = proxies {
@@ -1057,8 +1058,27 @@ fn inspect_local_policy() {
     });
     let vpn = Vpn::discover(&report, snapshot.routing.as_ref(), upstream.as_ref()).unwrap();
     assert!(vpn.local.controller.is_some());
-    system::script(&system::read().unwrap(), vpn.local.address).unwrap();
+    system::script(
+        &system::read().unwrap(),
+        vpn.local.address,
+        vpn.local.socks5,
+    )
+    .unwrap();
     let front = vpn.first().unwrap();
+    for (name, rt) in [
+        ("system", snapshot.routing.as_ref()),
+        ("uplink", upstream.as_ref()),
+    ] {
+        if let Some(rt) = rt {
+            println!(
+                "{name}: mode={} tun={:?} rules={} active={}",
+                rt.mode,
+                rt.tun_enabled,
+                rt.rules.total_rules,
+                rt.rules.active.len()
+            );
+        }
+    }
     println!(
         "System {} / VPN {} / linked {}",
         vpn.local.address.port(),
@@ -1453,6 +1473,8 @@ mod tests {
         let snapshot = api.poll().unwrap();
         assert_eq!(snapshot.version, "test");
         assert_eq!(snapshot.mode, "rule");
+        assert_eq!(snapshot.tun_enabled, Some(false));
+        assert_eq!(ApiSnapshot::empty().tun_enabled, None);
         assert_eq!(snapshot.uploaded_total, Some(111));
         assert_eq!(snapshot.downloaded_total, Some(222));
         assert_eq!(snapshot.memory_bytes, None);
@@ -1474,7 +1496,7 @@ mod tests {
             ),
             (
                 "/configs",
-                MockReply::Response(200, br#"{"mode":"rule","tun":{"enable":false}}"#),
+                MockReply::Response(200, br#"{"mode":"rule","tun":{"enable":true}}"#),
             ),
             ("/proxies", MockReply::Response(200, br#"{"proxies":{}}"#)),
             ("/rules", MockReply::Response(200, br#"{"rules":[]}"#)),
@@ -1491,6 +1513,8 @@ mod tests {
             ),
         ]);
         let snapshot = api.poll_with_consent(true, None).unwrap();
+        assert_eq!(snapshot.tun_enabled, Some(true));
+        assert_eq!(snapshot.routing.as_ref().unwrap().tun_enabled, Some(true));
         // `/traffic` remains the aggregate source even when details are enabled.
         assert_eq!(snapshot.uploaded_total, Some(111));
         assert_eq!(snapshot.downloaded_total, Some(222));

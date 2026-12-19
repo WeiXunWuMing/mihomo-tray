@@ -113,31 +113,64 @@ fn apply(flags: u32, url: &str) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::gui) fn script(state: &State, address: SocketAddr) -> Result<String> {
+impl State {
+    pub(super) fn direct(&self) -> bool {
+        self.flags == PROXY_TYPE_DIRECT
+    }
+
+    fn active_flags(&self) -> u32 {
+        (self.flags & !PROXY_TYPE_AUTO_DETECT) | PROXY_TYPE_AUTO_PROXY_URL
+    }
+
+    fn still_owned(&self, current: &State, url: &str) -> bool {
+        current.url == url
+            && current.flags == self.active_flags()
+            && current.server == self.server
+            && current.bypass == self.bypass
+    }
+}
+
+pub(in crate::gui) fn script(state: &State, address: SocketAddr, socks5: bool) -> Result<String> {
     ensure!(
         state.url.is_empty() && state.flags & PROXY_TYPE_AUTO_PROXY_URL == 0,
         "已有自动配置脚本，已保留。可使用独立分流窗口。"
     );
     ensure!(
-        state.flags & PROXY_TYPE_PROXY != 0
-            && address.ip().is_loopback()
-            && (state.server == address.to_string()
-                || (address.ip().is_ipv4()
-                    && state
-                        .server
-                        .eq_ignore_ascii_case(&format!("localhost:{}", address.port())))),
-        "需已启用指向当前本机 HTTP 入口的单一 Windows 手动代理"
+        address.ip().is_loopback() && address.port() != 0 && address.to_string() != ENTRY,
+        "需要独立的本机 VPN 端口"
     );
+    let base = if state.direct() {
+        // Preserve an explicitly unproxied Windows baseline, never a fallback after a failed hop.
+        "DIRECT".to_owned()
+    } else {
+        ensure!(
+            state.flags & PROXY_TYPE_PROXY != 0,
+            "无法保留 Windows 自动发现的代理，请使用独立窗口或应用入口"
+        );
+        ensure!(
+            !socks5
+                && (state.server == address.to_string()
+                    || (address.ip().is_ipv4()
+                        && state
+                            .server
+                            .eq_ignore_ascii_case(&format!("localhost:{}", address.port())))),
+            "Windows 手动代理须指向当前 VPN 的单一 HTTP 入口，已保留原设置"
+        );
+        format!("PROXY {address}")
+    };
     let mut bypass = Vec::new();
     let mut local = false;
+    let mut loopback_v6 = false;
     for item in state
         .bypass
         .split(';')
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !state.direct() && !s.is_empty())
     {
         if item.eq_ignore_ascii_case("<local>") {
             local = true;
+        } else if matches!(item, "::1" | "[::1]") {
+            loopback_v6 = true;
         } else {
             ensure!(
                 item.bytes()
@@ -148,11 +181,12 @@ pub(in crate::gui) fn script(state: &State, address: SocketAddr) -> Result<Strin
         }
     }
     let domains: Vec<_> = AI_PRESETS.iter().flat_map(|s| s.domains).collect();
-    // No DNS lookups or direct fallback on failure. Only the original exceptions go DIRECT.
+    // No DNS lookups or fallback list. A failed AI proxy must never try the base route.
     Ok(format!(
         r#"function FindProxyForURL(url, host) {{
- var base = "PROXY {address}", ai = {ai}, files = {files}, bypass = {bypass};
+ var base = "{base}", ai = {ai}, files = {files}, bypass = {bypass};
  host = host.toLowerCase().replace(/\.$/, "");
+ if ({loopback_v6} && (host === "::1" || host === "[::1]")) return "DIRECT";
  if ({local} && host.indexOf(".") < 0 && host.indexOf(":") < 0) return "DIRECT";
  for (var i = 0; i < bypass.length; ++i) if (shExpMatch(host,bypass[i])) return "DIRECT";
  if (!/^(https|wss):\/\/[^\/:?#]+(:[0-9]+)?([\/?#]|$)/i.test(url)) return base;
@@ -310,23 +344,68 @@ fn recover_owned(expected: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+#[derive(PartialEq, Eq)]
+struct Entry {
+    address: SocketAddr,
+    socks5: bool,
+    plain_pid: Option<u32>,
+}
+
+impl Entry {
+    fn from_hop(vpn: &Hop) -> Option<Self> {
+        let plain_pid = if vpn.controller.is_some() {
+            if !vpn.rules.known() {
+                return None;
+            }
+            None
+        } else {
+            // Plain entries need the IPv4 listener check in Hop::connect.
+            if !vpn.address.is_ipv4() || vpn.pid <= 4 || vpn.pid == std::process::id() {
+                return None;
+            }
+            Some(vpn.pid)
+        };
+        Some(Self {
+            address: vpn.address,
+            socks5: vpn.socks5,
+            plain_pid,
+        })
+    }
+}
+
 pub struct Session {
     watcher: Option<ChildStdin>,
     lease: Lease,
     original: State,
-    address: SocketAddr,
+    entry: Entry,
     server: JoinHandle<()>,
 }
 
 impl Session {
-    pub fn start(runtime: &Runtime, vpn: &Hop) -> Result<Self> {
-        ensure!(
-            vpn.controller.is_some() && vpn.rules.known() && !vpn.socks5,
-            "系统接入需要可识别规则的本机 Mihomo HTTP 代理"
-        );
+    pub fn eligible(vpn: &Hop) -> bool {
+        Entry::from_hop(vpn).is_some()
+    }
+
+    pub fn preview(vpn: &Hop) -> Result<State> {
+        let state = read()?;
+        script(&state, vpn.address, vpn.socks5)?;
+        Ok(state)
+    }
+
+    pub fn start(runtime: &Runtime, vpn: &Hop, original: State) -> Result<Self> {
+        let entry = Entry::from_hop(vpn).context("请检查本机 VPN 入口和规则")?;
+        let body = script(&original, vpn.address, vpn.socks5)?;
+        if let (Some(pid), SocketAddr::V4(addr)) = (entry.plain_pid, entry.address) {
+            ensure!(
+                crate::listeners::owns_loopback(*addr.ip(), addr.port(), pid)?,
+                "VPN 端口归属已变化，请重新检测"
+            );
+        }
         recover()?;
-        let original = read()?;
-        let body = script(&original, vpn.address)?;
+        ensure!(
+            read()? == original,
+            "确认期间 Windows 代理已变化，请重新检测"
+        );
         let (url, server) = host_pac(runtime, body)?;
         let lease = Lease {
             url,
@@ -336,10 +415,10 @@ impl Session {
             watcher: None,
             lease,
             original,
-            address: vpn.address,
+            entry,
             server,
         };
-        let flags = (session.original.flags & !PROXY_TYPE_AUTO_DETECT) | PROXY_TYPE_AUTO_PROXY_URL;
+        let flags = session.original.active_flags();
         write_atomic(&record(), &serde_json::to_vec(&session.lease)?)?;
         session.watcher = Some(watch(&session.lease.url)?);
         ensure!(
@@ -352,18 +431,12 @@ impl Session {
     }
 
     pub fn matches(&self, vpn: &Hop) -> bool {
-        self.address == vpn.address && !vpn.socks5 && vpn.controller.is_some()
+        Entry::from_hop(vpn).as_ref() == Some(&self.entry)
     }
 
     pub fn current(&self) -> Result<bool> {
         let state = read()?;
-        Ok(!self.server.is_finished()
-            && state.url == self.lease.url
-            && state.flags
-                & (PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_AUTO_DETECT)
-                == (PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_PROXY_URL)
-            && state.server == self.original.server
-            && state.bypass == self.original.bypass)
+        Ok(!self.server.is_finished() && self.original.still_owned(&state, &self.lease.url))
     }
 
     pub fn restore(&self) -> Result<()> {
@@ -391,7 +464,7 @@ mod tests {
         State {
             flags: PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_DETECT,
             server: "127.0.0.1:7891".into(),
-            bypass: "localhost;127.*;10.*;<local>".into(),
+            bypass: "localhost;127.*;10.*;[::1];<local>".into(),
             ..Default::default()
         }
     }
@@ -399,10 +472,15 @@ mod tests {
     #[test]
     fn refuses_foreign_pac_mismatched_proxy_and_complex_bypass() {
         let addr = "127.0.0.1:7891".parse().unwrap();
-        assert!(script(&original(), addr).is_ok());
+        assert!(script(&original(), addr, false).is_ok());
+        assert!(script(&original(), addr, true).is_err());
         for wrong in [
             State {
-                flags: PROXY_TYPE_DIRECT,
+                flags: PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_DETECT,
+                ..original()
+            },
+            State {
+                flags: 0,
                 ..original()
             },
             State {
@@ -422,7 +500,92 @@ mod tests {
                 ..original()
             },
         ] {
-            assert!(script(&wrong, addr).is_err());
+            assert!(script(&wrong, addr, false).is_err());
+        }
+    }
+
+    #[test]
+    fn direct_baseline_ignores_inactive_manual_settings_and_keeps_ai_on_dock() {
+        let state = State {
+            flags: PROXY_TYPE_DIRECT,
+            bypass: "*".into(),
+            ..original()
+        };
+        for socks5 in [true, false] {
+            let body = script(&state, "127.0.0.1:1080".parse().unwrap(), socks5).unwrap();
+            assert!(body.contains("base = \"DIRECT\""));
+            assert!(body.contains("bypass = []"));
+            assert!(body.contains(&format!("? \"PROXY {ENTRY}\" : base")));
+            assert!(!body.contains("7891") && !body.contains("1080"));
+        }
+        for invalid in [ENTRY, "127.0.0.1:0", "192.0.2.1:1080"] {
+            assert!(script(&state, invalid.parse().unwrap(), false).is_err());
+        }
+    }
+
+    #[test]
+    fn plain_session_cannot_follow_another_process_protocol_or_unreadable_controller() {
+        use super::super::relay::Vpn;
+        use crate::{
+            discovery::{ControllerInfo, DiscoveryReport},
+            endpoint::Endpoint,
+            listeners::Listener,
+        };
+        let report = DiscoveryReport {
+            listeners: vec![Listener {
+                address: "127.0.0.1".into(),
+                port: 18080,
+                pid: 99001,
+                process: None,
+                executable: None,
+                proxy_process: false,
+            }],
+            ..Default::default()
+        };
+        let mut hop = Vpn::manual(&report, 18080, false).unwrap().local;
+        let approved = Entry::from_hop(&hop);
+        assert!(approved.is_some());
+        hop.pid += 1;
+        assert!(Entry::from_hop(&hop) != approved);
+        hop.pid -= 1;
+        hop.socks5 = true;
+        assert!(Entry::from_hop(&hop) != approved);
+        hop.socks5 = false;
+        hop.controller = Some(ControllerInfo {
+            endpoint: Endpoint::local(9090),
+            secret: None,
+            version: None,
+        });
+        assert!(!Session::eligible(&hop));
+    }
+
+    #[test]
+    fn session_preserves_manual_mode_and_rejects_external_changes() {
+        for state in [
+            original(),
+            State {
+                flags: PROXY_TYPE_DIRECT,
+                ..original()
+            },
+        ] {
+            let mut active = State {
+                url: "ours".into(),
+                flags: state.active_flags(),
+                server: state.server.clone(),
+                bypass: state.bypass.clone(),
+            };
+            let lease = Lease {
+                url: active.url.clone(),
+                auto_detect: state.flags & PROXY_TYPE_AUTO_DETECT != 0,
+            };
+            assert!(state.still_owned(&active, "ours"));
+            assert!(!state.still_owned(&active, "other"));
+            assert_eq!(lease.flags(active.flags), state.flags);
+            active.flags ^= PROXY_TYPE_PROXY;
+            assert!(!state.still_owned(&active, "ours"));
+            active.flags ^= PROXY_TYPE_PROXY;
+            active.server.push('1');
+            assert!(!state.still_owned(&active, "ours"));
         }
     }
 
@@ -486,19 +649,34 @@ mod tests {
     #[ignore = "Requires the Windows AutoProxy service. Evaluates only a loopback PAC without changing system settings."]
     fn windows_evaluates_generated_script() {
         for server in ["127.0.0.1:7891", "127.0.0.1:7890"] {
-            evaluate_script(server);
+            evaluate_script(server, false);
         }
+        evaluate_script("", false);
+        evaluate_script("", true);
     }
 
-    fn evaluate_script(server: &str) {
+    fn evaluate_script(server: &str, socks5: bool) {
         use windows_sys::Win32::Networking::WinHttp::*;
         let rt = crate::gui::ai::relay::runtime().unwrap();
-        let state = State {
-            server: server.into(),
-            ..original()
+        let (state, addr) = if server.is_empty() {
+            (
+                State {
+                    flags: PROXY_TYPE_DIRECT,
+                    ..original()
+                },
+                "127.0.0.1:1080",
+            )
+        } else {
+            (
+                State {
+                    server: server.into(),
+                    ..original()
+                },
+                server,
+            )
         };
-        let addr = server.parse().unwrap();
-        let (url, task) = host_pac(&rt, script(&state, addr).unwrap()).unwrap();
+        let (url, task) =
+            host_pac(&rt, script(&state, addr.parse().unwrap(), socks5).unwrap()).unwrap();
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
         let pac = wide(&url);
         let mut options = WINHTTP_AUTOPROXY_OPTIONS {
@@ -524,6 +702,7 @@ mod tests {
                 ("https://api.openai.com:8443/", ENTRY),
                 ("https://example.org/", server),
                 ("https://10.1.2.3/", ""),
+                ("https://[::1]/", ""),
                 ("https://intranet/", ""),
             ];
             let services = AI_PRESETS
@@ -543,6 +722,15 @@ mod tests {
                 let ok =
                     WinHttpGetProxyForUrl(handle, wide(&target).as_ptr(), &mut options, &mut info);
                 assert_ne!(ok, 0, "{target} {}", std::io::Error::last_os_error());
+                assert_eq!(
+                    info.dwAccessType,
+                    if expected.is_empty() {
+                        WINHTTP_ACCESS_TYPE_NO_PROXY
+                    } else {
+                        WINHTTP_ACCESS_TYPE_NAMED_PROXY
+                    },
+                    "{target}"
+                );
                 let proxy = if info.lpszProxy.is_null() {
                     String::new()
                 } else {

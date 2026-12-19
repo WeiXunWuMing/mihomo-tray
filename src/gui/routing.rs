@@ -358,6 +358,7 @@ fn render_current_rules(ui: &mut egui::Ui, inventory: &RoutingInventory) {
     egui::CollapsingHeader::new("当前 Mihomo 规则")
         .default_open(true)
         .show(ui, |ui| {
+            ui.weak("规则模式从上到下匹配，先命中的规则决定去向。全局模式看 GLOBAL 组，直连模式不走代理。");
             if inventory.rules.is_empty() {
                 ui.label(RichText::new("当前有效规则列表为空。").weak());
                 return;

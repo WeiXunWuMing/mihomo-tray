@@ -43,7 +43,7 @@ pub struct Page {
     unresolved: [usize; AI_PRESETS.len()],
     session: Option<system::Session>,
     system_note: Option<String>,
-    confirming: bool,
+    confirming: Option<system::State>,
     trial: Option<relay::Trial>,
     copied_trial: bool,
     relay: Option<Relay>,
@@ -113,7 +113,7 @@ impl Page {
                 self.verification.store(false, Ordering::Release);
                 self.verification = Arc::default();
             }
-            self.confirming = false;
+            self.confirming = None;
             self.vpn = vpn;
             for card in &mut self.cards {
                 card.test = None;
@@ -244,24 +244,49 @@ impl Page {
             ui.menu_button("指定入口", |ui| {
                 ui.set_width(310.0);
                 ui.label("其他 VPN 的本机代理 · 仅本次运行");
-                ui.weak("仅供独立窗口和应用使用。无法读取该 VPN 的规则，也无法确认它会通过代理节点连接二级地址。");
+                ui.weak("无法读取此 VPN 的规则。请确认它会通过代理节点连接 ISP 或住宅地址。");
+                if let Some(port) = windows_http_port(report) {
+                    if ui
+                        .small_button(format!("填入 Windows 代理  127.0.0.1:{port}"))
+                        .clicked()
+                    {
+                        self.manual_port = port.to_string();
+                        self.manual_socks = false;
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.manual_socks, false, "HTTP");
                     ui.selectable_value(&mut self.manual_socks, true, "SOCKS5");
                     ui.label("127.0.0.1");
-                    ui.add(TextEdit::singleline(&mut self.manual_port).hint_text("端口").char_limit(5).desired_width(58.0));
+                    ui.add(
+                        TextEdit::singleline(&mut self.manual_port)
+                            .hint_text("端口")
+                            .char_limit(5)
+                            .desired_width(58.0),
+                    );
                 });
-                let Ok(port) = self.manual_port.parse::<u16>() else { return };
+                let Ok(port) = self.manual_port.parse::<u16>() else {
+                    return;
+                };
                 let candidate = Vpn::manual(report, port, self.manual_socks).and_then(|v| {
-                    ensure!(self.last_linked != Some(v.local.address), "此端口曾关联控制器，请先恢复规则读取");
+                    ensure!(
+                        self.last_linked != Some(v.local.address),
+                        "此端口曾关联控制器，请先恢复规则读取"
+                    );
                     Ok(v)
                 });
                 match candidate {
-                    Err(err) => { ui.weak(err.to_string()); }
+                    Err(err) => {
+                        ui.weak(err.to_string());
+                    }
                     Ok(vpn) => {
                         let pid = vpn.local.pid;
-                        let process = report.listeners.iter().find(|l| l.pid == pid)
-                            .and_then(|l| l.process.as_deref()).unwrap_or("进程名未知");
+                        let process = report
+                            .listeners
+                            .iter()
+                            .find(|l| l.pid == pid)
+                            .and_then(|l| l.process.as_deref())
+                            .unwrap_or("进程名未知");
                         ui.label(format!("请确认是你的 VPN · {process} (PID {pid})"));
                         if ui.button("确认使用该入口").clicked() {
                             self.manual = Some(vpn);
@@ -273,7 +298,7 @@ impl Page {
             });
         }
         if changed {
-            self.confirming = false;
+            self.confirming = None;
             self.discover(
                 Some(report),
                 data.api.as_ref().and_then(|a| a.routing.as_ref()),
@@ -306,7 +331,7 @@ impl Page {
                         change = Some(allowed);
                     }
                 } else {
-                    ui.weak("仅应用接入 · VPN 选路未核验")
+                    ui.weak("VPN 选路未核验")
                         .on_hover_text("此 VPN 未关联控制器。请确认二级代理地址在 VPN 中经代理节点转发。");
                 }
                 if let Some(api) = data
@@ -322,6 +347,8 @@ impl Page {
                 }
             } else if self.manual.is_some() {
                 ui.colored_label(ui.visuals().warn_fg_color, "指定入口已离线或归属变化，分流暂停");
+            } else if data.api.as_ref().is_some_and(|api| api.error.is_none() && api.mode.eq_ignore_ascii_case("direct")) {
+                ui.weak("Mihomo 为直连模式，已暂停双跳");
             } else if let Some(label) = data
                 .discovery
                 .as_ref()
@@ -332,7 +359,7 @@ impl Page {
             } else if data.discovery.is_none() || data.discovery_busy {
                 ui.weak("正在检测本机代理…");
             } else {
-                ui.weak("未检测到本机代理，请开启 VPN 后重新检测");
+                ui.weak("未检测到代理入口，请开启 VPN 的本机代理或点「指定入口」");
             }
         });
         if let Some(allowed) = change {
@@ -375,7 +402,8 @@ impl Page {
         } else {
             0.0
         };
-        let height = (ui.available_height() - 194.0 - trial_space).max(80.0);
+        let confirm_space = if self.confirming.is_some() { 42.0 } else { 0.0 };
+        let height = (ui.available_height() - 194.0 - trial_space - confirm_space).max(80.0);
         design::card_frame(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -388,6 +416,34 @@ impl Page {
                 } else if self.saved.default.is_some() {
                     ui.weak("切换即保存，对新连接生效");
                 }
+                ui.menu_button("分流依据", |ui| {
+                    ui.set_width(326.0);
+                    let api = data.api.as_ref().filter(|api| api.error.is_none());
+                    let hop = self.vpn.as_ref().and_then(|v| v.first().ok());
+                    let rt = hop.and_then(|h| {
+                        let controller = &h.controller.as_ref()?.endpoint;
+                        let api = api?;
+                        [api.uplink.as_ref(), api.routing.as_ref()].into_iter().flatten()
+                            .find(|rt| rt.controller.as_ref() == Some(controller))
+                    });
+                    if let Some(rt) = rt {
+                        ui.label(format!("VPN · {} · TUN {}", super::app::mode_label(&rt.mode), super::app::tun_label(rt.tun_enabled)));
+                        if rt.mode.eq_ignore_ascii_case("global") {
+                            ui.weak("全局模式由 GLOBAL 组决定出口，不逐条匹配规则。");
+                        } else if rt.mode.eq_ignore_ascii_case("rule") && rt.rules.available {
+                            ui.weak(format!("VPN 有 {} 条启用的规则，按顺序判断。直连沿用原线路，拒绝或无法判断时暂停双跳。", rt.rules.active.len()));
+                        } else {
+                            ui.weak("无法读取当前模式的规则，双跳暂停。");
+                        }
+                    } else if hop.is_some_and(|h| h.controller.is_none()) {
+                        ui.label("普通 VPN · 规则和 TUN 状态未知");
+                        ui.weak("Dock 把二级地址交给本机代理，无法确认 VPN 是否用节点连接它。");
+                    } else {
+                        ui.label("暂无可用的 VPN 分流信息");
+                    }
+                    ui.separator();
+                    ui.weak("VPN 可通过 TUN 虚拟网卡接收流量。只有进入 Dock 的 AI 域名连接才可追加第二跳。悬停服务名可查看域名和判定。");
+                });
                 right(ui, |ui| {
                     ui.label(RichText::new("下载域名走原线路  ⓘ").weak())
                         .on_hover_ui(|ui| {
@@ -453,7 +509,8 @@ impl Page {
                                                 {
                                                     "未判定，双跳暂停"
                                                 }
-                                                None => "未判定",
+                                                None if self.vpn.is_some() => "按所选线路转发，VPN 选路不可见",
+                                                None => "等待本机代理",
                                             };
                                             ui.weak(format!("{domain}  ·  {status}"));
                                         }
@@ -706,12 +763,12 @@ impl Page {
             session.restore()?;
         }
         self.session = None;
-        self.confirming = false;
+        self.confirming = None;
         Ok(())
     }
 
     fn connect_system(&mut self) -> Result<String> {
-        self.confirming = false;
+        let original = self.confirming.take().context("请先确认系统接入范围")?;
         self.system_note = None;
         ensure!(
             self.relay.as_ref().is_some_and(Relay::running),
@@ -721,6 +778,7 @@ impl Page {
         self.session = Some(system::Session::start(
             self.runtime.as_ref().context("转发未启动")?,
             &vpn.local,
+            original,
         )?);
         Ok("已开启系统接入，支持系统自动配置的应用将在新连接使用分流".into())
     }
@@ -800,7 +858,7 @@ impl Page {
                     self.trial = Some(trial);
                     self.refresh_policy();
                     self.copied_trial = false;
-                    self.confirming = false;
+                    self.confirming = None;
                 }
                 Err(err) => return Some(Err(err)),
             }
@@ -845,14 +903,11 @@ impl Page {
                 } else if running {
                     let ready = !needs_consent
                         && self.vpn.as_ref().is_some_and(|v| {
-                            v.local.controller.is_some()
-                                && !v.local.socks5
-                                && v.local.rules.known()
-                                && v.uplink.is_ok()
+                            system::Session::eligible(&v.local) && v.uplink.is_ok()
                         });
-                    if self.confirming {
+                    if self.confirming.is_some() {
                         if ui.button("取消").clicked() {
-                            self.confirming = false;
+                            self.confirming = None;
                         }
                         if ui
                             .add_enabled(ready, Button::new("确认开启").selected(true))
@@ -862,12 +917,19 @@ impl Page {
                         }
                     } else if ui
                         .add_enabled(ready, Button::new("系统接入"))
-                        .on_disabled_hover_text("请检查本机 HTTP 代理、分流规则与双跳核验授权")
+                        .on_disabled_hover_text("请检查本机 VPN 入口、分流规则与核验授权。普通 VPN 需要 IPv4 本机入口。")
                         .on_hover_text("让支持 Windows 自动代理脚本的应用自动使用 AI 分流")
                         .clicked()
                     {
-                        self.confirming = true;
-                        self.system_note = None;
+                        if let Some(vpn) = &self.vpn {
+                            match system::Session::preview(&vpn.local) {
+                                Ok(state) => {
+                                    self.confirming = Some(state);
+                                    self.system_note = None;
+                                }
+                                Err(e) => self.system_note = Some(e.to_string()),
+                            }
+                        }
                     }
                 }
                 if running {
@@ -908,8 +970,22 @@ impl Page {
                 message = Some(result);
             }
         }
-        if self.confirming {
-            ui.label("本次运行临时启用 Windows 代理脚本并暂停自动检测，退出时还原。仅接入 AI 的 HTTPS 连接。");
+        let plain = self
+            .vpn
+            .as_ref()
+            .is_some_and(|v| v.local.controller.is_none());
+        if let Some(state) = &self.confirming {
+            ui.label(if state.direct() {
+                "临时接入 AI 的 HTTPS 请求。普通网站和下载仍不使用系统代理，退出还原。"
+            } else {
+                "临时接入 AI 的 HTTPS 请求并暂停自动检测。普通网站和下载沿用原代理，退出还原。"
+            });
+            if plain {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "无法读取 VPN 规则。AI 按所选线路转发，请确认 VPN 对二级地址走代理。",
+                );
+            }
         } else if let Some(note) = &self.system_note {
             ui.colored_label(ui.visuals().error_fg_color, note);
         } else if let Some(Err(reason)) = self.vpn.as_ref().map(|v| &v.uplink) {
@@ -920,7 +996,13 @@ impl Page {
                 "请在上方勾选「允许读连接表核验双跳」。核验前不会发送二级代理认证。",
             );
         } else if self.session.is_some() {
-            ui.weak("系统接入中 · 仅限支持 PAC 的应用 · 无法确认双跳时暂停该连接");
+            ui.weak(if plain {
+                "系统接入中 · 仅限支持 PAC 的应用 · 已指定本机 VPN，内部选路未核验"
+            } else if self.vpn.is_none() {
+                "系统入口保留中 · VPN 已离线或进程变化，暂停新连接。更换 VPN 后请关闭接入并重新确认。"
+            } else {
+                "系统接入中 · 仅限支持 PAC 的应用 · 无法确认双跳时暂停该连接"
+            });
         }
         if self.saved.default.is_none() {
             ui.weak("保存后可选系统接入或独立窗口。默认保持原有系统设置。");
@@ -992,13 +1074,7 @@ impl Page {
                 } else if !needs_consent && self.vpn.as_ref().is_some_and(|v| v.uplink.is_ok()) {
                     if self.session.is_some() {
                         ui.weak("等待 AI 连接。已建立的连接可能需要重新打开。");
-                    } else if self
-                        .vpn
-                        .as_ref()
-                        .is_some_and(|v| v.local.controller.is_none() || v.local.socks5)
-                    {
-                        ui.weak("等待 AI 连接。打开分流窗口，或复制入口到应用的 HTTPS 代理设置。");
-                    } else if !self.confirming {
+                    } else if self.confirming.is_none() && self.system_note.is_none() {
                         ui.weak("等待 AI 连接。可开启系统接入、使用分流窗口或复制入口。");
                     }
                 }
@@ -1006,6 +1082,16 @@ impl Page {
         }
         message
     }
+}
+
+fn windows_http_port(report: &crate::discovery::DiscoveryReport) -> Option<u16> {
+    let system = &report.system_proxy;
+    let endpoint = system.endpoint.as_ref()?;
+    (system.enabled
+        && system.protocol == Some(crate::endpoint::ProxyProtocol::Http)
+        && endpoint.host == "127.0.0.1"
+        && Vpn::manual(report, endpoint.port, false).is_ok())
+    .then_some(endpoint.port)
 }
 
 fn right(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {

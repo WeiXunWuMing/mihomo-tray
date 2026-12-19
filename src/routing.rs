@@ -471,6 +471,8 @@ pub struct RuntimeRoutingSnapshot {
     #[serde(skip)]
     pub controller: Option<Endpoint>,
     #[serde(skip)]
+    pub tun_enabled: Option<bool>,
+    #[serde(skip)]
     pub inbounds: BTreeMap<u16, &'static str>,
     pub definitions: Vec<UpstreamDefinition>,
     pub rules: RoutingRulesSnapshot,
