@@ -136,6 +136,55 @@ pub(in crate::gui) fn local_dialer(
 }
 
 impl Vpn {
+    /// An explicit per-run choice for VPNs without a readable controller.
+    /// Never infer the protocol from a port number or the executable name.
+    pub fn manual(report: &DiscoveryReport, port: u16, socks5: bool) -> Result<Self> {
+        let endpoint = Endpoint::local(port);
+        let address = endpoint.socket_addr().context("无效的回环端口")?;
+        ensure!(
+            port != 0 && address.to_string() != ENTRY,
+            "不能使用分流入口"
+        );
+        let mut owners = report
+            .listeners
+            .iter()
+            .filter(|l| l.port == port && listen_address_matches(&l.address, &endpoint));
+        let listener = owners.next().context("未检测到监听，请确认 VPN 端口")?;
+        let pid = listener.pid;
+        ensure!(
+            pid > 4 && pid != std::process::id() && owners.all(|l| l.pid == pid),
+            "端口归属不明确或指向系统或 Dock"
+        );
+        ensure!(
+            !report
+                .controllers
+                .iter()
+                .map(|c| &c.endpoint)
+                .chain(&report.configured_controller)
+                .any(|controller| {
+                    controller.port == port
+                        || report.listeners.iter().any(|l| {
+                            l.pid == pid
+                                && l.port == controller.port
+                                && listen_address_matches(&l.address, controller)
+                        })
+                }),
+            "检测到 Mihomo 控制器，请使用自动识别以保留规则核验"
+        );
+        Ok(Self {
+            local: Hop {
+                address,
+                pid,
+                socks5,
+                verify_always: false,
+                controller: None,
+                exits: Arc::new([]),
+                rules: Policy::default(),
+            },
+            uplink: Ok(None),
+        })
+    }
+
     pub fn discover(
         report: &DiscoveryReport,
         runtime: Option<&RuntimeRoutingSnapshot>,
@@ -357,7 +406,7 @@ impl Hop {
         source: SocketAddr,
         endpoint: Endpoint,
         consent: &Arc<AtomicBool>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let controller = self.controller.as_ref().context("没有已验证的本机控制器")?;
         ensure!(controller.endpoint.is_local(), "仅允许本机控制器");
         let client = crate::mihomo_api::MihomoClient::new(
@@ -372,35 +421,39 @@ impl Hop {
         static SLOTS: Semaphore = Semaphore::const_new(4);
         let allowed = consent.clone();
         let slot = SLOTS.acquire().await?;
-        let verified = tokio::task::spawn_blocking(move || -> Result<bool> {
+        // An aborted tunnel drops the receiver. A running blocking read may
+        // finish but must not initiate any more connection-table requests.
+        let (cancel, _guard) = tokio::sync::oneshot::channel::<()>();
+        let leaf = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
             let _slot = slot;
             for delay in [0, 100, 250, 500, 900] {
                 std::thread::sleep(Duration::from_millis(delay));
-                ensure!(allowed.load(Ordering::Acquire), "已取消二跳核验");
+                ensure!(
+                    !cancel.is_closed() && allowed.load(Ordering::Acquire),
+                    "已取消二跳核验"
+                );
                 let snapshot = client.connections().context("无法读取本机代理的连接状态")?;
                 if let Some(result) = socket_route(&snapshot, source, inbound, &endpoint, &exits) {
                     return Ok(result);
                 }
             }
-            Ok(false)
+            Ok(None)
         })
         .await
         .context("二跳核验任务中断")??;
-        ensure!(
-            verified && consent.load(Ordering::Acquire),
-            "未确认二级代理经过代理节点，未发送认证信息"
-        );
-        Ok(())
+        let leaf = leaf.filter(|_| consent.load(Ordering::Acquire));
+        ensure!(leaf.is_some(), "未确认二级代理经过代理节点，未发送认证信息");
+        // Verification stands on its own; only the label shown to the user may be omitted.
+        Ok(leaf.as_deref().and_then(node_label).map(str::to_owned))
     }
 
     async fn connect(
         &self,
         profile: Option<&Profile>,
-        destination: &str,
+        target: &Endpoint,
         consent: &Arc<AtomicBool>,
-    ) -> Result<(Tunnel, Duration, bool)> {
+    ) -> Result<(Tunnel, Duration, bool, Option<String>)> {
         let start = Instant::now();
-        let target = Endpoint::new(destination, 443);
         let upstream = profile.map(Profile::endpoint).transpose()?;
         let route = upstream
             .as_ref()
@@ -426,31 +479,46 @@ impl Hop {
                 .await
                 .context("本机代理连接失败")?,
         );
+        if self.controller.is_none() {
+            if let SocketAddr::V4(addr) = self.address {
+                ensure!(
+                    crate::listeners::owns_loopback(*addr.ip(), addr.port(), self.pid)?,
+                    "本机代理端口归属已变化，请重新确认 VPN"
+                );
+            }
+        }
         negotiate(
             &mut stream,
             self.socks5,
-            upstream.as_ref().unwrap_or(&target),
+            upstream.as_ref().unwrap_or(target),
             None,
         )
         .await
         .context("本机代理未建立隧道")?;
+        let mut node = None;
         if let Some(endpoint) = upstream.filter(|_| verify) {
-            self.verify_route(stream.get_ref().local_addr()?, endpoint, consent)
+            node = self
+                .verify_route(stream.get_ref().local_addr()?, endpoint, consent)
                 .await?;
         }
         if let Some(profile) = profile {
+            ensure!(!verify || consent.load(Ordering::Acquire), "已撤销双跳核验");
             let auth = (!profile.username.is_empty()).then_some(profile);
-            negotiate(&mut stream, profile.socks5, &target, auth)
+            negotiate(&mut stream, profile.socks5, target, auth)
                 .await
                 .context("二级代理连接失败")?;
         }
-        Ok((stream, start.elapsed(), verify))
+        Ok((stream, start.elapsed(), verify, node))
     }
 
     pub async fn test(&self, profile: &Profile, consent: &Arc<AtomicBool>) -> Result<Duration> {
-        let (_, elapsed, _) = timeout(
+        let (_, elapsed, _, _) = timeout(
             LIMIT,
-            self.connect(Some(profile), "api.openai.com", consent),
+            self.connect(
+                Some(profile),
+                &Endpoint::new("api.openai.com", 443),
+                consent,
+            ),
         )
         .await
         .context("检测超时")??;
@@ -464,7 +532,7 @@ fn socket_route(
     inbound: u16,
     target: &Endpoint,
     exits: &[String],
-) -> Option<bool> {
+) -> Option<Option<String>> {
     let port = |v: &serde_json::Value| v.as_str()?.parse::<u16>().ok();
     let mut matched = snapshot["connections"].as_array()?.iter().filter(|entry| {
         let m = &entry["metadata"];
@@ -489,22 +557,47 @@ fn socket_route(
                     .is_some_and(|h| h.eq_ignore_ascii_case(&target.host)),
             }
     });
+    // mihomo's tracker reports `chains` leaf-first: the dialing adapter creates it with its
+    // own name and each enclosing group appends itself (`Chain.Last()` returns `chains[0]`).
+    // A selector's `now` can name a group or lag behind; this socket's leaf is the evidence.
     let chain = matched.next()?["chains"].as_array()?;
-    Some(
-        matched.next().is_none()
-            && chain
-                .first()
-                .and_then(|v| v.as_str())
-                .is_some_and(|leaf| exits.iter().any(|name| name == leaf))
-            && chain.iter().all(|v| {
-                v.as_str().is_some_and(|s| {
-                    !matches!(
-                        s,
-                        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
-                    )
-                })
-            }),
-    )
+    let leaf = chain.first().and_then(|v| v.as_str()).unwrap_or_default();
+    let proven = matched.next().is_none()
+        && exits.iter().any(|name| name == leaf)
+        && chain.iter().all(|v| {
+            v.as_str().is_some_and(|s| {
+                !matches!(
+                    s,
+                    "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+                )
+            })
+        });
+    Some(proven.then(|| leaf.to_owned()))
+}
+
+// Node names come from subscriptions. Show only short, printable labels and omit anything
+// that looks like a URL, credential, token or invisible formatting; never alter proof.
+pub(super) fn node_label(name: &str) -> Option<&str> {
+    let name = name.trim();
+    let invisible = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    };
+    let lower = name.to_ascii_lowercase();
+    let ok = !name.is_empty()
+        && name.chars().count() <= 48
+        && !name.chars().any(invisible)
+        && !name.contains([':', '?', '@', '&', '='])
+        && !["password", "passwd", "secret", "token", "uuid"]
+            .iter()
+            .any(|k| lower.contains(k))
+        && !name
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '_' | '-'))
+            .any(|part| part.len() >= 24)
+        && !name
+            .split(|c: char| !c.is_ascii_digit() && c != '.')
+            .any(|part| part.parse::<std::net::Ipv4Addr>().is_ok());
+    ok.then_some(name)
 }
 
 async fn negotiate(
@@ -591,17 +684,22 @@ async fn socks_connect(stream: &mut Tunnel, to: &Endpoint, auth: Option<&Profile
     Ok(())
 }
 
-fn destination(bytes: &[u8]) -> Result<&str> {
+fn destination(bytes: &[u8]) -> Result<(&str, u16)> {
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut fields);
     ensure!(
         request.parse(bytes)?.is_complete() && request.method == Some("CONNECT"),
         "仅支持 HTTPS CONNECT"
     );
-    let raw = request
+    let (raw, port) = request
         .path
-        .and_then(|path| path.strip_suffix(":443"))
-        .context("仅支持 HTTPS 443")?;
+        .and_then(|path| path.rsplit_once(':'))
+        .context("目标缺少端口")?;
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p != 0 && p.to_string() == port)
+        .context("目标端口无效")?;
     let host = normalized_domain(raw).context("目标域名无效")?;
     ensure!(
         host.contains('.')
@@ -610,7 +708,13 @@ fn destination(bytes: &[u8]) -> Result<&str> {
             && matches!(url::Host::parse(host), Ok(url::Host::Domain(_))),
         "仅支持域名"
     );
-    Ok(host)
+    // PAC decisions may be cached by host. Only allow non-443 passthrough
+    // for the same AI names the script directs here, never as a general proxy.
+    ensure!(
+        port == 443 || (find_service(host).is_some() && !is_download(host)),
+        "仅支持 AI 域名的备用端口"
+    );
+    Ok((host, port))
 }
 
 pub struct Hit {
@@ -618,6 +722,8 @@ pub struct Hit {
     pub target: Target,
     pub download: bool,
     pub verified: bool,
+    /// Leaf node mihomo reported for this exact socket. Some only when `verified`.
+    pub verified_node: Option<String>,
     pub port: Option<u16>,
     pub when: Instant,
     pub elapsed: Result<Duration, String>,
@@ -632,9 +738,11 @@ struct Plan {
 }
 
 impl Plan {
-    async fn open(&self, host: &str) -> Result<Tunnel> {
+    async fn open(&self, host: &str, port: u16) -> Result<(Tunnel, bool)> {
         let vpn = self.vpn.as_ref().context("等待本机代理")?;
-        let service = find_service(host);
+        // The 443 overlay never supplies an ISP account on another port.
+        let service = find_service(host).filter(|_| port == 443);
+        let destination = Endpoint::new(host, port);
         let requested = self.routes.route(service.map(|s| s.id), host);
         let route = vpn.route(host, requested);
         let (port, target) = route
@@ -646,7 +754,7 @@ impl Plan {
                 Target::LocalDefault => None,
                 _ => Some(self.routes.profiles.get(&target).context("线路未保存")?),
             };
-            timeout(LIMIT, hop.connect(profile, host, &self.consent))
+            timeout(LIMIT, hop.connect(profile, &destination, &self.consent))
                 .await
                 .context("隧道超时")?
         }
@@ -656,23 +764,29 @@ impl Plan {
                 service: service.label,
                 target,
                 download: is_download(host),
-                verified: opened.as_ref().is_ok_and(|(_, _, verified)| *verified),
+                verified: opened.as_ref().is_ok_and(|(_, _, verified, _)| *verified),
+                verified_node: opened
+                    .as_ref()
+                    .ok()
+                    .filter(|(_, _, verified, _)| *verified)
+                    .and_then(|(_, _, _, node)| node.clone()),
                 port,
                 when: Instant::now(),
                 elapsed: opened
                     .as_ref()
-                    .map(|(_, elapsed, _)| *elapsed)
+                    .map(|(_, elapsed, _, _)| *elapsed)
                     .map_err(|e| format!("{e:#}")),
             }));
         }
-        Ok(opened?.0)
+        let (stream, _, verified, _) = opened?;
+        Ok((stream, verified))
     }
 }
 
 async fn serve(socket: TcpStream, plan: watch::Receiver<Plan>) -> Result<()> {
     let mut client = BufReader::new(socket);
     let bytes = timeout(LIMIT, header(&mut client)).await??;
-    let Ok(host) = destination(&bytes) else {
+    let Ok((host, port)) = destination(&bytes) else {
         client
             .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
             .await?;
@@ -680,9 +794,9 @@ async fn serve(socket: TcpStream, plan: watch::Receiver<Plan>) -> Result<()> {
     };
     let current = plan.borrow().clone();
     drop(plan);
-    let opened = current.open(host).await;
+    let opened = current.open(host, port).await;
     drop(current);
-    let Ok(mut upstream) = opened else {
+    let Ok((mut upstream, _)) = opened else {
         client
             .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
             .await?;
@@ -710,26 +824,33 @@ impl Relay {
         let listener = runtime
             .block_on(TcpListener::bind(ENTRY))
             .context("本机分流端口 17893 不可用")?;
-        let (plan, receiver) = watch::channel(Plan {
-            consent,
-            routes,
-            vpn,
-            latest: watch::channel(None).0,
-        });
+        Ok(Self::listen(
+            runtime,
+            listener,
+            Plan {
+                consent,
+                routes,
+                vpn,
+                latest: watch::channel(None).0,
+            },
+        ))
+    }
+
+    fn listen(runtime: &Runtime, listener: TcpListener, initial: Plan) -> Self {
+        let (plan, receiver) = watch::channel(initial);
         let task = runtime.spawn(async move {
-            let slots = Arc::new(Semaphore::new(128));
+            // Ending a trial must close its established tunnels as well as the listener.
+            let mut connections = tokio::task::JoinSet::new();
             while let Ok((socket, _)) = listener.accept().await {
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                while connections.try_join_next().is_some() {}
+                if connections.len() >= 128 {
                     continue;
-                };
+                }
                 let plan = receiver.clone();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let _ = serve(socket, plan).await;
-                });
+                connections.spawn(serve(socket, plan));
             }
         });
-        Ok(Self { plan, task })
+        Self { plan, task }
     }
 
     pub fn running(&self) -> bool {
@@ -758,6 +879,91 @@ impl Drop for Relay {
     }
 }
 
+/// An explicit, short-lived preview of routing with the old entry removed.
+/// No system settings, Edge profiles or listeners are shared with the regular entry.
+pub(super) struct Trial {
+    pub relay: Relay,
+    pub address: SocketAddr,
+    check: Option<tokio::task::JoinHandle<Result<()>>>,
+    pub result: Option<Result<()>>,
+}
+
+impl Trial {
+    pub fn start(runtime: &Runtime, current: &Relay) -> Result<Self> {
+        let mut plan = current.plan.borrow().clone();
+        ensure!(plan.consent.load(Ordering::Acquire), "请先允许核验双跳");
+        let front = plan
+            .vpn
+            .take()
+            .and_then(|v| v.uplink.ok().flatten())
+            .filter(|h| h.controller.is_some() && h.verify_always && h.rules.known())
+            .context("未确认独立的前置 VPN")?;
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0"))?;
+        let address = listener.local_addr()?;
+        plan.vpn = Some(Vpn {
+            local: front,
+            uplink: Ok(None),
+        });
+        plan.latest = watch::channel(None).0;
+        let relay = Relay::listen(runtime, listener, plan);
+        Ok(Self {
+            relay,
+            address,
+            check: None,
+            result: None,
+        })
+    }
+
+    pub fn test_chatgpt(&mut self, runtime: &Runtime) {
+        if self.check.is_none() {
+            self.result = None;
+            let plan = self.relay.plan.borrow().clone();
+            self.check = Some(runtime.spawn(async move {
+                let vpn = plan.vpn.as_ref().context("缺少 VPN")?;
+                let target = plan.routes.selected("openai");
+                ensure!(
+                    target != Target::LocalDefault,
+                    "请先为 OpenAI 选择 ISP 或住宅"
+                );
+                let hosts = ["chatgpt.com", "api.openai.com"];
+                // Check both policies before sending anything. A successful direct
+                // connection must never count as a successful double-hop trial.
+                for host in hosts {
+                    ensure!(
+                        vpn.route(host, target).with_context(|| host)?.1 == target,
+                        "{host} 由 VPN 直连，无法验证双跳"
+                    );
+                }
+                for host in hosts {
+                    let (_, verified) = plan.open(host, 443).await.with_context(|| host)?;
+                    ensure!(verified, "{host} 未核验 VPN 节点");
+                }
+                Ok(())
+            }));
+        }
+    }
+
+    pub fn testing(&mut self, runtime: &Runtime) -> bool {
+        if self.check.as_ref().is_some_and(|task| task.is_finished()) {
+            self.result = self.check.take().map(|task| {
+                runtime
+                    .block_on(task)
+                    .context("试用检测中断")
+                    .and_then(|r| r)
+            });
+        }
+        self.check.is_some()
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        if let Some(task) = &self.check {
+            task.abort();
+        }
+    }
+}
+
 pub fn runtime() -> Result<Runtime> {
     Ok(Builder::new_multi_thread()
         .worker_threads(1)
@@ -775,7 +981,7 @@ mod tests {
             local: Hop {
                 verify_always: false,
                 address,
-                pid: 123,
+                pid: std::process::id(),
                 socks5,
                 controller: None,
                 exits: Arc::new([]),
@@ -793,6 +999,67 @@ mod tests {
             password: "pass".into(),
             socks5,
         }
+    }
+
+    #[test]
+    fn ordinary_vpn_needs_no_old_profile_and_stays_pinned_to_its_owner() {
+        let listener = Listener {
+            address: "127.0.0.1".into(),
+            port: 43210,
+            pid: 99333,
+            process: Some("OtherVpn.exe".into()),
+            executable: None,
+            proxy_process: false,
+        };
+        let mut report = DiscoveryReport {
+            listeners: vec![listener.clone()],
+            ..Default::default()
+        };
+        assert!(Vpn::discover(&report, None, None).is_none());
+        for socks in [false, true] {
+            let vpn = Vpn::manual(&report, listener.port, socks).unwrap();
+            assert_eq!(vpn.first().unwrap().socks5, socks);
+            assert!(vpn.local.controller.is_none() && matches!(vpn.uplink, Ok(None)));
+            assert_eq!(vpn.policy("chatgpt.com"), None);
+            assert_eq!(
+                vpn.route("chatgpt.com", Target::Isp).unwrap().1,
+                Target::Isp
+            );
+        }
+        let mut page = super::super::Page {
+            manual: Some(Vpn::manual(&report, listener.port, true).unwrap()),
+            ..Default::default()
+        };
+        page.discover(Some(&report), None, None);
+        assert!(page.vpn.is_some());
+        report.listeners[0].pid += 1;
+        page.discover(Some(&report), None, None);
+        assert!(page.vpn.is_none());
+        report.listeners.push(listener.clone());
+        assert!(Vpn::manual(&report, listener.port, true).is_err());
+        report.listeners.clear();
+        assert!(Vpn::manual(&report, listener.port, true).is_err());
+        report.listeners.push(Listener {
+            pid: std::process::id(),
+            ..listener
+        });
+        assert!(Vpn::manual(&report, 43210, true).is_err());
+    }
+
+    #[test]
+    fn replaced_vpn_listener_receives_no_handshake_between_scans() {
+        runtime().unwrap().block_on(async {
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut old = vpn(server.local_addr().unwrap(), false);
+            old.local.pid += 1;
+            let err = old
+                .test(&profile(false), &Arc::default())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("归属"));
+            let mut peer = server.accept().await.unwrap().0;
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        });
     }
 
     #[test]
@@ -836,6 +1103,8 @@ mod tests {
             ),
             ..Default::default()
         };
+        assert!(Vpn::manual(&report, 7890, false).is_err());
+        assert!(Vpn::manual(&report, 9090, false).is_err());
         let discovered = Vpn::discover(&report, Some(&inventory), None).unwrap();
         assert!(discovered.local.controller.is_some());
         let mut page = super::super::Page::default();
@@ -1082,6 +1351,39 @@ proxy-groups:
         assert!(local_dialer(&report).unwrap().is_none());
     }
 
+    async fn verified_connect(
+        first: &TcpListener,
+        ctl: &TcpListener,
+        host: &str,
+        socks: bool,
+        leaf: &str,
+    ) {
+        let port = first.local_addr().unwrap().port();
+        let (peer, source) = first.accept().await.unwrap();
+        let mut peer = BufReader::new(peer);
+        accept_hop(&mut peer, false, false, "isp.example", 12345).await;
+        let mut api = BufReader::new(ctl.accept().await.unwrap().0);
+        assert!(header(&mut api)
+            .await
+            .unwrap()
+            .starts_with(b"GET /connections "));
+        let body = serde_json::json!({"connections":[{"metadata":{
+            "network":"tcp","sourceIP":"127.0.0.1","sourcePort":source.port().to_string(),
+            "destinationPort":"12345","inboundPort":port.to_string(),"host":"isp.example"
+        },"chains":[leaf,"AI"]}]})
+        .to_string();
+        api.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        accept_hop(&mut peer, socks, true, host, 443).await;
+    }
+
     #[test]
     fn linked_and_standalone_vpn_verify_before_auth_and_keep_downloads_on_base() {
         let check = |standalone| async move {
@@ -1089,11 +1391,17 @@ proxy-groups:
             let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ctl = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = first.local_addr().unwrap().port();
-            let (mut report, primary, front) = linked_fixture(
+            let (mut report, primary, mut front) = linked_fixture(
                 base.local_addr().unwrap().port(),
                 port,
                 ctl.local_addr().unwrap().port(),
             );
+            // The VPN dashboard shows AI -> vpn-node, but the second socket really leaves via hk-02.
+            front.definitions =
+                crate::routing::definitions_from_proxies(&serde_json::json!({"proxies":{
+                    "vpn-node":{"type":"AnyTLS"}, "hk-02":{"type":"Vmess"},
+                    "AI":{"type":"Selector","now":"vpn-node","all":["vpn-node","hk-02"]}
+                }}));
             let mut base = Some(base);
             let vpn = if standalone {
                 base = None;
@@ -1118,24 +1426,14 @@ proxy-groups:
                 consent: Arc::default(),
                 latest: watch::channel(None).0,
             };
-            assert!(plan.open("chatgpt.com").await.is_err());
+            assert!(plan.open("chatgpt.com", 443).await.is_err());
             plan.consent.store(true, Ordering::Release);
             let server = tokio::spawn(async move {
-                for (host, socks) in [("chatgpt.com", false), ("gemini.google.com", true)] {
-                    let (peer, source) = first.accept().await.unwrap();
-                    let mut peer = BufReader::new(peer);
-                    accept_hop(&mut peer, false, false, "isp.example", 12345).await;
-                    let mut api = BufReader::new(ctl.accept().await.unwrap().0);
-                    assert!(header(&mut api)
-                        .await
-                        .unwrap()
-                        .starts_with(b"GET /connections "));
-                    let body=serde_json::json!({"connections":[{"metadata":{
-                            "network":"tcp","sourceIP":"127.0.0.1","sourcePort":source.port().to_string(),
-                            "destinationPort":"12345","inboundPort":port.to_string(),"host":"isp.example"
-                        },"chains":["vpn-node","PROXY"]}]}).to_string();
-                    api.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-                    accept_hop(&mut peer, socks, true, host, 443).await;
+                for (host, socks, leaf) in [
+                    ("chatgpt.com", false, "vpn-node"),
+                    ("gemini.google.com", true, "hk-02"),
+                ] {
+                    verified_connect(&first, &ctl, host, socks, leaf).await;
                 }
                 let base = base.unwrap_or(first);
                 for host in ["desktop-release.openai.com", "claude.ai", "www.google.com"] {
@@ -1143,23 +1441,34 @@ proxy-groups:
                     accept_hop(&mut peer, false, false, host, 443).await;
                 }
             });
-            for (domain, expected) in [
-                ("chatgpt.com", Target::Isp),
-                ("gemini.google.com", Target::Residential),
+            for (domain, expected, leaf) in [
+                ("chatgpt.com", Target::Isp, "vpn-node"),
+                ("gemini.google.com", Target::Residential, "hk-02"),
             ] {
-                plan.open(domain).await.unwrap();
+                plan.open(domain, 443).await.unwrap();
                 let hit = plan.latest.borrow();
                 let hit = hit.as_ref().unwrap();
                 assert_eq!(
-                    (hit.port, hit.target, hit.verified),
-                    (Some(port), expected, true)
+                    (
+                        hit.port,
+                        hit.target,
+                        hit.verified,
+                        hit.verified_node.as_deref()
+                    ),
+                    (Some(port), expected, true, Some(leaf))
                 );
             }
             for domain in ["desktop-release.openai.com", "claude.ai", "www.google.com"] {
-                plan.open(domain).await.unwrap();
+                plan.open(domain, 443).await.unwrap();
+                if let Some(hit) = plan.latest.borrow().as_ref() {
+                    assert!(!hit.verified && hit.verified_node.is_none());
+                }
             }
             server.await.unwrap();
-            assert!(plan.open("chatgpt.com").await.is_err());
+            assert!(plan.open("chatgpt.com", 443).await.is_err());
+            let hit = plan.latest.borrow();
+            let hit = hit.as_ref().unwrap();
+            assert!(hit.elapsed.is_err() && !hit.verified && hit.verified_node.is_none());
         };
         runtime().unwrap().block_on(async {
             for standalone in [false, true] {
@@ -1167,6 +1476,203 @@ proxy-groups:
                     .await
                     .unwrap();
             }
+        });
+    }
+
+    #[test]
+    fn trial_screen_fits_and_revocation_retires_only_the_trial() {
+        use super::super::{design, AppData, Page};
+        use eframe::egui::{self, accesskit::Role};
+        let ctx = egui::Context::default();
+        design::apply(&ctx);
+        ctx.enable_accesskit();
+        let (report, primary, front) = linked_fixture(7891, 7890, 9092);
+        let mut page = Page::default();
+        page.discover(Some(&report), Some(&primary), Some(&front));
+        Arc::make_mut(&mut page.saved)
+            .put(Target::Isp, profile(false))
+            .unwrap();
+        page.set_verification(true);
+        let rt = page.runtime().unwrap();
+        let socket = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        page.relay = Some(Relay::listen(
+            page.runtime.as_ref().unwrap(),
+            socket,
+            Plan {
+                consent: page.verification.clone(),
+                vpn: page.vpn.clone(),
+                routes: page.saved.clone(),
+                latest: watch::channel(None).0,
+            },
+        ));
+        let screen = |page: &mut Page| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(696.0, 650.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(page
+                        .render(
+                            ui,
+                            &AppData {
+                                discovery: Some(report.clone()),
+                                ..Default::default()
+                            }
+                        )
+                        .is_none());
+                    let bounds = ui.min_rect();
+                    assert!(
+                        bounds.bottom() <= 650.0 && bounds.right() <= 696.0,
+                        "{bounds:?}"
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .filter(|(_, node)| node.role() == Role::Button)
+                .filter_map(|(_, node)| node.label().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        assert!(screen(&mut page).iter().any(|s| s == "试用单 VPN"));
+        let mut trial =
+            Trial::start(page.runtime.as_ref().unwrap(), page.relay.as_ref().unwrap()).unwrap();
+        trial.result = Some(Ok(()));
+        trial.relay.plan.borrow().latest.send_replace(Some(Hit {
+            service: "OpenAI / ChatGPT",
+            target: Target::Isp,
+            download: false,
+            verified: true,
+            verified_node: Some("区域节点".repeat(12)),
+            port: Some(7890),
+            when: Instant::now(),
+            elapsed: Ok(Duration::from_millis(120)),
+        }));
+        page.trial = Some(trial);
+        page.refresh_policy();
+        assert_eq!(page.policy("direct.openai.com"), None);
+        let buttons = screen(&mut page);
+        assert!(buttons.iter().any(|s| s == "测 ChatGPT"));
+        assert!(!buttons
+            .iter()
+            .any(|s| s == "打开分流窗口" || s == "系统接入" || s == "复制入口"));
+        let previous = page.verification.clone();
+        page.set_verification(false);
+        page.set_verification(true);
+        assert!(!previous.load(Ordering::Acquire));
+        assert!(page.trial.is_none());
+        assert_eq!(
+            page.policy("direct.openai.com"),
+            Some(RuleDisposition::Direct)
+        );
+        let normal = page.relay.as_ref().unwrap();
+        assert!(normal.running());
+        normal.with_hit(|hit| assert!(hit.is_none()));
+    }
+
+    #[test]
+    fn trial_excludes_old_rules_and_revokes_its_own_tunnels_only() {
+        use crate::routing::RoutingRulesSnapshot;
+        use serde_json::json;
+        let rt = runtime().unwrap();
+        let bind = || rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let (old, first, ctl, entry) = (bind(), bind(), bind(), bind());
+        let address = entry.local_addr().unwrap();
+        let port = first.local_addr().unwrap().port();
+        let (report, mut primary, mut front) = linked_fixture(
+            old.local_addr().unwrap().port(),
+            port,
+            ctl.local_addr().unwrap().port(),
+        );
+        primary.rules =
+            RoutingRulesSnapshot::from_api(&json!({"rules":[{"type":"Match","proxy":"DIRECT"}]}));
+        let routes = {
+            let mut r = Routes::default();
+            r.put(Target::Isp, profile(false)).unwrap();
+            Arc::new(r)
+        };
+        let consent = Arc::new(AtomicBool::new(false));
+        let current = Relay::listen(
+            &rt,
+            entry,
+            Plan {
+                consent: consent.clone(),
+                routes: routes.clone(),
+                latest: watch::channel(None).0,
+                vpn: Vpn::discover(&report, Some(&primary), Some(&front)),
+            },
+        );
+        assert!(Trial::start(&rt, &current).is_err());
+        consent.store(true, Ordering::Release);
+        // The unknown API rule must stop the test before even opening the first tunnel.
+        let mut blocked = Trial::start(&rt, &current).unwrap();
+        blocked.test_chatgpt(&rt);
+        let check = blocked.check.take().unwrap();
+        let err = rt.block_on(check).unwrap().unwrap_err();
+        assert!(err.to_string().contains("api.openai.com"));
+        drop(blocked);
+        front.rules =
+            RoutingRulesSnapshot::from_api(&json!({"rules":[{"type":"Match","proxy":"vpn-node"}]}));
+        let linked = Vpn::discover(&report, Some(&primary), Some(&front)).unwrap();
+        assert_eq!(
+            linked.route("chatgpt.com", Target::Isp).unwrap().1,
+            Target::LocalDefault
+        );
+        current.update(routes, Some(linked), consent);
+        let mut trial = Trial::start(&rt, &current).unwrap();
+        assert!(trial.address.ip().is_loopback());
+        assert_ne!(trial.address, address);
+        trial.test_chatgpt(&rt);
+        let check = trial.check.take().unwrap();
+        rt.block_on(async {
+            timeout(Duration::from_secs(6), async {
+                for host in ["chatgpt.com", "api.openai.com"] {
+                    verified_connect(&first, &ctl, host, false, "vpn-node").await;
+                }
+                check.await.unwrap().unwrap();
+                trial.relay.with_hit(|hit| {
+                    let h = hit.unwrap();
+                    assert_eq!(
+                        (h.port, h.verified_node.as_deref()),
+                        (Some(port), Some("vpn-node"))
+                    );
+                });
+                current.with_hit(|hit| assert!(hit.is_none()));
+                let download = |addr| async move {
+                    let mut client = BufReader::new(TcpStream::connect(addr).await.unwrap());
+                    negotiate(
+                        &mut client,
+                        false,
+                        &Endpoint::new("downloads.chatgpt.com", 443),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    client
+                };
+                let app = tokio::spawn(download(trial.address));
+                let mut vpn_side = BufReader::new(first.accept().await.unwrap().0);
+                accept_hop(&mut vpn_side, false, false, "downloads.chatgpt.com", 443).await;
+                let mut app = app.await.unwrap();
+                drop(trial);
+                let mut byte = [0];
+                assert_eq!(app.read(&mut byte).await.unwrap_or(0), 0);
+                assert_eq!(vpn_side.read(&mut byte).await.unwrap_or(0), 0);
+                let original = tokio::spawn(download(address));
+                let mut peer = BufReader::new(old.accept().await.unwrap().0);
+                accept_hop(&mut peer, false, false, "downloads.chatgpt.com", 443).await;
+                original.await.unwrap();
+            })
+            .await
+            .unwrap();
         });
     }
 
@@ -1186,8 +1692,13 @@ proxy-groups:
                 &["exit".to_string()],
             )
         };
-        assert_eq!(check(vec![item.clone()]), Some(true));
-        assert_eq!(check(vec![item.clone(), item.clone()]), Some(false));
+        assert_eq!(check(vec![item.clone()]), Some(Some("exit".into())));
+        assert_eq!(check(vec![item.clone(), item.clone()]), Some(None));
+        // Another socket's different leaf never leaks into this one.
+        let mut other = item.clone();
+        other["metadata"]["sourcePort"] = json!("52002");
+        other["chains"] = json!(["spare", "AI"]);
+        assert_eq!(check(vec![other, item.clone()]), Some(Some("exit".into())));
         for field in [
             "network",
             "sourceIP",
@@ -1208,8 +1719,100 @@ proxy-groups:
         ] {
             let mut wrong = item.clone();
             wrong["chains"] = chain;
-            assert_eq!(check(vec![wrong]), Some(false));
+            assert_eq!(check(vec![wrong]), Some(None));
         }
+        // The tracker row may appear before its chain; keep waiting rather than guessing.
+        let mut pending = item.clone();
+        pending.as_object_mut().unwrap().remove("chains");
+        assert_eq!(check(vec![pending]), None);
+    }
+
+    #[test]
+    fn node_labels_omit_urls_secrets_and_invisible_text() {
+        for name in [
+            "vpn-node",
+            "🇯🇵 东京 01",
+            "HK-IPLC-01-x2.0",
+            "  US Los Angeles | 1.5x ",
+        ] {
+            assert_eq!(node_label(name), Some(name.trim()));
+        }
+        for name in [
+            "",
+            "   ",
+            "vmess://eyJhZGQiOiIxLjIuMy40In0",
+            "https://sub.example/api?token=abc",
+            "user@relay.example",
+            "hk-9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+            "node(Ym9ndXNTZWNyZXRWYWx1ZTEyMzQ1Njc4)",
+            "sub.example.com/api?k=abc12345",
+            "HK 203.0.113.42",
+            "美国05:12345",
+            "node password hunter2",
+            "key=abcdef",
+            "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+            "Ym9ndXNTZWNyZXRWYWx1ZTEyMzQ1Njc4",
+            "evil\u{202E}gnp.exe",
+            "line\nbreak",
+            "zero\u{200B}width",
+            &"长".repeat(49),
+        ] {
+            assert_eq!(node_label(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn unsafe_node_name_keeps_verification_but_hides_label() {
+        runtime().unwrap().block_on(async {
+            for (leaf, shown) in [("hk-02", Some("hk-02")), ("ss://c2VjcmV0QGhvc3Q6MQ", None)] {
+                let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut hop = vpn(local.local_addr().unwrap(), false).local;
+                hop.controller = Some(ControllerInfo {
+                    endpoint: Endpoint::local(api.local_addr().unwrap().port()),
+                    secret: None,
+                    version: None,
+                });
+                hop.exits = Arc::new(["hk-01".into(), leaf.into()]);
+                let allowed = Arc::new(AtomicBool::new(true));
+                let server = tokio::spawn(async move {
+                    verified_connect(&local, &api, "api.openai.com", false, leaf).await;
+                });
+                let (_, _, verified, node) = timeout(
+                    Duration::from_secs(3),
+                    hop.connect(
+                        Some(&profile(false)),
+                        &Endpoint::new("api.openai.com", 443),
+                        &allowed,
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(verified);
+                assert_eq!(node.as_deref(), shown);
+                server.await.unwrap();
+            }
+            // Without a controller nothing is verified, so no node is ever claimed.
+            let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hop = vpn(local.local_addr().unwrap(), false).local;
+            let server = tokio::spawn(async move {
+                let mut peer = BufReader::new(local.accept().await.unwrap().0);
+                accept_hop(&mut peer, false, false, "isp.example", 12345).await;
+                accept_hop(&mut peer, false, true, "api.openai.com", 443).await;
+            });
+            let allowed = Arc::new(AtomicBool::new(true));
+            let (_, _, verified, node) = hop
+                .connect(
+                    Some(&profile(false)),
+                    &Endpoint::new("api.openai.com", 443),
+                    &allowed,
+                )
+                .await
+                .unwrap();
+            assert!(!verified && node.is_none());
+            server.await.unwrap();
+        });
     }
 
     #[test]
@@ -1348,13 +1951,19 @@ proxy-groups:
                     latest: latest.clone(),
                 };
                 let (tx, rx) = watch::channel(plan.clone());
-                for (host, expected, fail) in [
-                    ("chatgpt.com", Some(Target::Isp), false),
-                    ("downloads.openai.com", Some(Target::LocalDefault), false),
-                    ("claude.ai", Some(Target::LocalDefault), false),
-                    ("openai.com.example", None, false),
-                    ("api.openai.com", Some(Target::Isp), true),
-                    ("chatgpt.com", None, true),
+                for (host, port, expected, fail) in [
+                    ("chatgpt.com", 8443, None, false),
+                    ("chatgpt.com", 443, Some(Target::Isp), false),
+                    (
+                        "downloads.openai.com",
+                        443,
+                        Some(Target::LocalDefault),
+                        false,
+                    ),
+                    ("claude.ai", 443, Some(Target::LocalDefault), false),
+                    ("openai.com.example", 443, None, false),
+                    ("api.openai.com", 443, Some(Target::Isp), true),
+                    ("chatgpt.com", 443, None, true),
                 ] {
                     latest.send_replace(None);
                     if expected.is_none() && fail {
@@ -1370,7 +1979,7 @@ proxy-groups:
                     );
                     let task = tokio::spawn(serve(entry.accept().await.unwrap().0, rx.clone()));
                     client
-                        .write_all(format!("CONNECT {host}:443 HTTP/1.1\r\n\r\nping").as_bytes())
+                        .write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\n\r\nping").as_bytes())
                         .await
                         .unwrap();
                     if expected.is_some() || !fail {
@@ -1384,7 +1993,7 @@ proxy-groups:
                                 .await
                                 .unwrap();
                         } else {
-                            accept_hop(&mut peer, false, expected == Some(Target::Isp), host, 443)
+                            accept_hop(&mut peer, false, expected == Some(Target::Isp), host, port)
                                 .await;
                             expect_bytes(&mut peer, b"ping").await;
                             peer.write_all(b"pong").await.unwrap();
@@ -1417,6 +2026,11 @@ proxy-groups:
         for line in [
             "GET https://openai.com/",
             "CONNECT example.org:80",
+            "CONNECT example.org:8443",
+            "CONNECT downloads.openai.com:8443",
+            "CONNECT openai.com:0",
+            "CONNECT openai.com:+443",
+            "CONNECT openai.com:65536",
             "CONNECT 127.0.0.1:443",
             "CONNECT 0x7f.0.0.1:443",
             "CONNECT app.localhost:443",

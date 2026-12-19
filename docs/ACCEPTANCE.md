@@ -4,6 +4,15 @@
 
 本记录区分**已通过的源码与构建检查**和**尚未执行的真实 GUI 运行验收**。源码通过测试不代表当前发布构建已经完成运行验收；旧版运行结果也不能替代新版验收。
 
+## 单个 Dock 托盘与常用 VPN（2026-12-19）
+
+- 在没有旧配置、没有控制器、没有旧托盘进程的测试数据下，验证了手动指定本机 HTTP 和 SOCKS5 入口。回环测试覆盖两跳协议的四种组合、认证和免认证。端口归属不符时，对端没有收到握手字节。手动入口只在本次运行有效，不能证明 VPN 对二级地址的实际选路。
+- 旧托盘与 VPN 对目标的规则不同时，独立试用只采用 VPN 的规则。模拟的 ChatGPT 网页和 API 隧道均在发送二级认证前核验实际连接，结束试用会断开试用隧道，常规入口仍可用。无窗口界面测试覆盖试用、授权撤销和长节点名。方案参考了 [mihomo-tool](https://github.com/huc-a/mihomo-tool) 的多入口设计和 [SwitchyOmega](https://github.com/FelisCatus/SwitchyOmega/wiki/FAQ) 的独立代理设置。
+- 对照 Mihomo 的[端口规则](https://github.com/MetaCubeX/mihomo/blob/v1.19.33/rules/common/port.go)、[区间解析](https://github.com/MetaCubeX/mihomo/blob/v1.19.33/common/utils/ranges.go)和[节点顺序](https://github.com/MetaCubeX/mihomo/blob/v1.19.33/constant/adapters.go#L88-L94)验证匹配与显示。列表、范围和首条命中顺序有单测，无法安全解析的输入暂停推断。
+- 在 WinHTTP 默认缓存下复现同一主机先访问 8443 再访问 443 时的代理误选。改为按域名交给 Dock，再按 CONNECT 端口决定是否追加第二跳。两套本机代理地址均通过全部预设域名、下载清单和端口顺序检查。测试只使用临时回环 PAC，没有写入 Windows 代理。
+- 只读检查现有规则，并在内存中模拟保留和退出旧内核，ChatGPT 网页与 API 均命中 VPN 代理。Cursor 和 Grok 仍有无法确定的规则。未停用旧托盘、未打开 GUI 或启用系统接入，未用真实 ISP 认证访问 OpenAI。
+- GUI 构建通过 264 项常规测试和 2 项单独运行的环境测试，基础构建通过 143 项测试，两者均通过严格 Clippy。独立构建 `Single-VPN/Mihomo-Dock.exe` 共 6,769,664 字节，SHA-256 为 `b2694414844d51deaa671e34a6f478c9fc870ba5092fcfee15c66cddbf152f8f`。
+
 ## 保留旧配置、迁移到单个 VPN 内核（2026-12-19）
 
 - 先复现旧 YAML 把前置 VPN 误当成自身上游。修复后，即使旧入口因配置和环境变量得到更高评分，Windows 正在使用的代理与唯一控制器同进程时，Dock 能跟随该入口。残留的转发声明仅在目标与已确认的新入口一致、控制器不同的情况下跳过。控制器缺失、入口协议不符或仍指向已停用端口时，测试中的 ISP 连接均受阻。

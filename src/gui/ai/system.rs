@@ -155,7 +155,7 @@ pub(in crate::gui) fn script(state: &State, address: SocketAddr) -> Result<Strin
  host = host.toLowerCase().replace(/\.$/, "");
  if ({local} && host.indexOf(".") < 0 && host.indexOf(":") < 0) return "DIRECT";
  for (var i = 0; i < bypass.length; ++i) if (shExpMatch(host,bypass[i])) return "DIRECT";
- if (!/^(https|wss):\/\/[^\/:?#]+(:443)?([\/?#]|$)/i.test(url)) return base;
+ if (!/^(https|wss):\/\/[^\/:?#]+(:[0-9]+)?([\/?#]|$)/i.test(url)) return base;
  function matches(items) {{
    for (var j = 0; j < items.length; ++j)
      if (host === items[j] || host.slice(-items[j].length-1) === "."+items[j]) return true;
@@ -502,6 +502,7 @@ mod tests {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
         let pac = wide(&url);
         let mut options = WINHTTP_AUTOPROXY_OPTIONS {
+            // Keep the normal Windows cache enabled to catch same-host port mix-ups.
             dwFlags: WINHTTP_AUTOPROXY_CONFIG_URL,
             lpszAutoConfigUrl: pac.as_ptr(),
             ..Default::default()
@@ -510,21 +511,37 @@ mod tests {
         unsafe {
             let handle = WinHttpOpen(null(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), 0);
             assert!(!handle.is_null());
-            for (target, expected) in [
-                ("https://chatgpt.com/", ENTRY),
+            let cases = [
                 ("https://api.openai.com/", ENTRY),
-                ("https://gemini.google.com/", ENTRY),
-                ("https://downloads.claude.ai/", server),
+                ("https://chatgpt.com:443/", ENTRY),
+                ("https://files.oaiusercontent.com/", ENTRY),
+                ("https://cdn.downloads.chatgpt.com/", server),
                 ("https://notopenai.com/", server),
+                ("https://chatgpt.com.example.org/", server),
                 ("http://chatgpt.com/", server),
-                ("https://openai.com:8443/", server),
+                ("https://openai.com:8443/", ENTRY),
+                ("https://openai.com/", ENTRY),
+                ("https://api.openai.com:8443/", ENTRY),
                 ("https://example.org/", server),
                 ("https://10.1.2.3/", ""),
                 ("https://intranet/", ""),
-            ] {
+            ];
+            let services = AI_PRESETS
+                .iter()
+                .flat_map(|s| s.domains)
+                .map(|host| (format!("https://{host}/"), ENTRY));
+            let downloads = DOWNLOADS
+                .iter()
+                .map(|host| (format!("https://{host}/"), server));
+            for (target, expected) in cases
+                .into_iter()
+                .map(|(url, route)| (url.to_owned(), route))
+                .chain(services)
+                .chain(downloads)
+            {
                 let mut info = WINHTTP_PROXY_INFO::default();
                 let ok =
-                    WinHttpGetProxyForUrl(handle, wide(target).as_ptr(), &mut options, &mut info);
+                    WinHttpGetProxyForUrl(handle, wide(&target).as_ptr(), &mut options, &mut info);
                 assert_ne!(ok, 0, "{target} {}", std::io::Error::last_os_error());
                 let proxy = if info.lpszProxy.is_null() {
                     String::new()

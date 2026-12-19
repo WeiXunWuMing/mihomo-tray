@@ -145,6 +145,38 @@ fn network_port(value: u32) -> u16 {
 }
 
 #[cfg(windows)]
+fn ipv4_listeners(buffer: &[u8], count: usize) -> impl Iterator<Item = Tcp4Row> + '_ {
+    buffer[4..]
+        .as_chunks::<{ std::mem::size_of::<Tcp4Row>() }>()
+        .0
+        .iter()
+        .take(count)
+        .map(|bytes| unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<Tcp4Row>()) })
+        .filter(|row| row.state == MIB_TCP_STATE_LISTEN)
+}
+
+// Recheck only local listeners, without opening processes or reading active connections.
+#[cfg(all(windows, feature = "gui"))]
+pub(crate) fn owns_loopback(ip: Ipv4Addr, port: u16, pid: u32) -> anyhow::Result<bool> {
+    let buffer = read_table(AF_INET)?;
+    if buffer.len() < 4 {
+        return Ok(false);
+    }
+    let count = u32::from_ne_bytes(buffer[..4].try_into().unwrap()) as usize;
+    let mut found = false;
+    for row in ipv4_listeners(&buffer, count) {
+        let addr = Ipv4Addr::from(row.local_addr.to_ne_bytes());
+        if network_port(row.local_port) == port && (ip == addr || addr.is_unspecified()) {
+            if row.pid != pid {
+                return Ok(false);
+            }
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(windows)]
 fn listeners_for_family(
     address_family: u32,
     process_cache: &mut HashMap<u32, (Option<String>, Option<String>)>,
@@ -157,16 +189,7 @@ fn listeners_for_family(
     let mut listeners = Vec::new();
 
     if address_family == AF_INET {
-        let row_size = std::mem::size_of::<Tcp4Row>();
-        for index in 0..count {
-            let offset = 4 + index * row_size;
-            let Some(bytes) = buffer.get(offset..offset + row_size) else {
-                break;
-            };
-            let row = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const Tcp4Row) };
-            if row.state != MIB_TCP_STATE_LISTEN {
-                continue;
-            }
+        for row in ipv4_listeners(&buffer, count) {
             let address = Ipv4Addr::from(row.local_addr.to_ne_bytes());
             let (process, executable) = process_cache
                 .entry(row.pid)

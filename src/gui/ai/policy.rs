@@ -6,8 +6,47 @@ use ipnet::IpNet;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+const MAX_PORT_RANGES: usize = 28;
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Policy(Arc<[(Condition, Option<Action>)]>);
+
+#[derive(PartialEq, Eq)]
+struct PortRanges(Box<[(u16, u16)]>);
+
+impl PortRanges {
+    // Accept ordinary Mihomo lists and inclusive ranges. Do not guess for
+    // reversed bounds, empty segments or ports requiring integer truncation.
+    fn parse(payload: &str) -> Option<Self> {
+        fn number(s: &str) -> Option<u16> {
+            let s = s.trim();
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok()
+        }
+
+        let mut ranges = Vec::new();
+        for segment in payload.split(['/', ',']) {
+            if ranges.len() == MAX_PORT_RANGES {
+                return None;
+            }
+            let (start, end) = segment.split_once('-').unwrap_or((segment, segment));
+            let bounds = (number(start)?, number(end)?);
+            if bounds.0 > bounds.1 {
+                return None;
+            }
+            ranges.push(bounds);
+        }
+        Some(Self(ranges.into_boxed_slice()))
+    }
+
+    fn contains(&self, port: u16) -> bool {
+        self.0
+            .iter()
+            .any(|&(start, end)| port >= start && port <= end)
+    }
+}
 
 #[derive(PartialEq, Eq)]
 enum Condition {
@@ -16,7 +55,7 @@ enum Condition {
     Keyword(String),
     Cidr(IpNet, bool),
     Site(Arc<super::geosite::GeoSite>),
-    Port(u16),
+    Port(PortRanges),
     Always,
     Unknown,
 }
@@ -119,14 +158,13 @@ impl Policy {
                 },
                 "network" if payload.eq_ignore_ascii_case("tcp") => Condition::Always,
                 "network" if payload.eq_ignore_ascii_case("udp") => continue,
-                "dstport" => payload
-                    .parse()
+                "dstport" => PortRanges::parse(payload)
                     .map(Condition::Port)
                     .unwrap_or(Condition::Unknown),
-                "inport" => match payload.parse::<u16>() {
-                    Ok(p) if p == port => Condition::Always,
-                    Ok(_) => continue,
-                    Err(_) => Condition::Unknown,
+                "inport" => match PortRanges::parse(payload) {
+                    Some(ranges) if ranges.contains(port) => Condition::Always,
+                    Some(_) => continue,
+                    None => Condition::Unknown,
                 },
                 "ipcidr" => {
                     let cfg = &report.config_routing;
@@ -192,7 +230,7 @@ impl Policy {
                     ip.is_none() && crate::presets::matches_domain_suffix(&host, d)
                 }
                 Condition::Keyword(d) => ip.is_none() && host.contains(d),
-                Condition::Port(p) => port == *p,
+                Condition::Port(ranges) => ranges.contains(port),
                 Condition::Site(site) => ip.is_none() && site.matches(&host)?,
                 Condition::Cidr(net, no_resolve) => match ip {
                     Some(ip) => net.contains(&ip),
@@ -328,5 +366,162 @@ mod tests {
         assert_eq!(p.lookup("example.com", 443), Some(Action::Direct));
         rt.rules.invalid_entries = 1;
         assert!(!Policy::compile(&Default::default(), &rt, 7891).known());
+    }
+
+    #[test]
+    fn dst_and_in_port_lists_and_ranges_match_positive_and_boundary_cases() {
+        let rt = runtime(json!([
+            {"type":"InPort","payload":"7890/7892-7895","proxy":"Stop"},
+            {"type":"DstPort","payload":"80/443,8000-8080/ 9000 - 9002 ","proxy":"AI"},
+            {"type":"DstPort","payload":"0/65535","proxy":"Stop"},
+            {"type":"DstPort","payload":"1234-1234","proxy":"Home"},
+            {"type":"Match","proxy":"Home"}
+        ]));
+        let p = Policy::compile(&Default::default(), &rt, 7891);
+        // Positive matches (single ports, ranges, domain & IP)
+        for port in [80, 443, 8000, 8042, 8080, 9000, 9001, 9002] {
+            assert_eq!(p.lookup("example.com", port), Some(Action::Proxy));
+            assert_eq!(p.lookup("192.0.2.10", port), Some(Action::Proxy));
+        }
+        // Boundary u16 min/max and single-point range
+        assert_eq!(p.lookup("example.com", 0), Some(Action::Reject));
+        assert_eq!(p.lookup("example.com", 65535), Some(Action::Reject));
+        assert_eq!(p.lookup("example.com", 1234), Some(Action::Direct));
+        // Range edge misses fall through to Match -> Home (Direct)
+        for port in [79, 81, 442, 444, 7999, 8081, 8999, 9003, 1233, 1235] {
+            assert_eq!(p.lookup("example.com", port), Some(Action::Direct));
+        }
+        // Full u16 range 0-65535 matches everything
+        let all_ports = runtime(json!([
+            {"type":"DstPort","payload":"0-65535","proxy":"AI"},
+            {"type":"Match","proxy":"Home"}
+        ]));
+        let all_p = Policy::compile(&Default::default(), &all_ports, 7891);
+        assert_eq!(all_p.lookup("example.com", 0), Some(Action::Proxy));
+        assert_eq!(all_p.lookup("example.com", 443), Some(Action::Proxy));
+        assert_eq!(all_p.lookup("example.com", 65535), Some(Action::Proxy));
+        // Matching InPort list/range wins over later rules
+        for inbound in [7890, 7892, 7893, 7895] {
+            let hit = Policy::compile(&Default::default(), &rt, inbound);
+            assert_eq!(hit.lookup("example.com", 443), Some(Action::Reject));
+        }
+        // Non-matching InPort edges do not trigger the Stop rule
+        for inbound in [7889, 7891, 7896] {
+            let miss = Policy::compile(&Default::default(), &rt, inbound);
+            assert_eq!(miss.lookup("example.com", 443), Some(Action::Proxy));
+        }
+    }
+
+    #[test]
+    fn port_range_segment_limit_matches_upstream_twenty_eight() {
+        let twenty_eight = (1..=28)
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        let rt_ok = runtime(json!([
+            {"type":"DstPort","payload":twenty_eight,"proxy":"AI"},
+            {"type":"Match","proxy":"Home"}
+        ]));
+        let p_ok = Policy::compile(&Default::default(), &rt_ok, 7891);
+        assert!(p_ok.known());
+        assert_eq!(p_ok.lookup("example.com", 1), Some(Action::Proxy));
+        assert_eq!(p_ok.lookup("example.com", 28), Some(Action::Proxy));
+        assert_eq!(p_ok.lookup("example.com", 29), Some(Action::Direct));
+
+        let twenty_nine = (1..=29)
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        let rt_too_many = runtime(json!([
+            {"type":"DstPort","payload":twenty_nine,"proxy":"Stop"},
+            {"type":"Match","proxy":"AI"}
+        ]));
+        let p_too_many = Policy::compile(&Default::default(), &rt_too_many, 7891);
+        assert!(!p_too_many.known());
+        assert_eq!(p_too_many.lookup("example.com", 1), None);
+        assert_eq!(p_too_many.lookup("example.com", 443), None);
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_port_payloads_stop_inference_conservatively() {
+        assert!(PortRanges::parse("").is_none());
+        assert!(PortRanges::parse("   ").is_none());
+
+        let invalid_payloads = [
+            "*",
+            "65536",
+            "70000",
+            "80-65536",
+            "8080-8000",
+            "80-90-100",
+            "-80",
+            "80-",
+            "-",
+            "+80",
+            "80-+443",
+            "80//443",
+            "/80",
+            "80/",
+            "80,,443",
+            "80/ /443",
+            "[80]",
+            "http",
+            "80:443",
+            "80 443",
+        ];
+
+        for rule_type in ["DstPort", "InPort"] {
+            for payload in invalid_payloads {
+                let rt = runtime(json!([
+                    {"type":rule_type,"payload":payload,"proxy":"Stop"},
+                    {"type":"Match","proxy":"AI"}
+                ]));
+                let p = Policy::compile(&Default::default(), &rt, 7891);
+                assert!(
+                    !p.known(),
+                    "{rule_type} payload {payload:?} must be unknown"
+                );
+                assert_eq!(
+                    p.lookup("example.com", 443),
+                    None,
+                    "{rule_type} payload {payload:?} must not fall through to Match"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn port_rules_preserve_first_match_order_and_unresolved_cidr_safety() {
+        let rt = runtime(json!([
+            {"type":"DstPort","payload":"80/443","proxy":"Home"},
+            {"type":"DstPort","payload":"443","proxy":"AI"},
+            {"type":"DstPort","payload":"8080-8000","proxy":"Stop"},
+            {"type":"Match","proxy":"AI"}
+        ]));
+        let p = Policy::compile(&Default::default(), &rt, 7891);
+        assert!(p.known());
+        // First matching rule wins over later overlapping DstPort
+        assert_eq!(p.lookup("example.com", 443), Some(Action::Direct));
+        assert_eq!(p.lookup("example.com", 80), Some(Action::Direct));
+        // Unmatched traffic hits the malformed DstPort rule and stops instead of falling through
+        assert_eq!(p.lookup("example.com", 8080), None);
+        assert_eq!(p.lookup("example.com", 8443), None);
+
+        // Unresolved IP-CIDR before a matching InPort range still requires agreement
+        let cidr_disagree = runtime(json!([
+            {"type":"IPCIDR","payload":"192.0.2.0/24","proxy":"Home"},
+            {"type":"InPort","payload":"7890-7892","proxy":"AI"}
+        ]));
+        let p_disagree = Policy::compile(&Default::default(), &cidr_disagree, 7891);
+        assert_eq!(p_disagree.lookup("example.com", 443), None);
+        assert_eq!(p_disagree.lookup("192.0.2.5", 443), Some(Action::Direct));
+        assert_eq!(p_disagree.lookup("198.51.100.5", 443), Some(Action::Proxy));
+
+        let cidr_agree = runtime(json!([
+            {"type":"IPCIDR","payload":"192.0.2.0/24","proxy":"AI"},
+            {"type":"InPort","payload":"7890-7892","proxy":"AI"}
+        ]));
+        let p_agree = Policy::compile(&Default::default(), &cidr_agree, 7891);
+        assert_eq!(p_agree.lookup("example.com", 443), Some(Action::Proxy));
     }
 }
