@@ -180,7 +180,7 @@ async function startEngine() {
   if (!fs.existsSync(configFile)) throw new Error('请先导入订阅')
   if (await controllerAlive()) {
     const settings = loadSettings()
-    if (settings.systemProxyEnabled) { setSystemProxy(true, settings); saveSettings(settings) }
+    setSystemProxy(true, settings); saveSettings(settings)
     if (settings.statsEnabled) startStats()
     return false
   }
@@ -194,7 +194,7 @@ async function startEngine() {
   for (let i = 0; i < 15; i++) {
     if (await controllerAlive()) {
       const settings = loadSettings()
-      if (settings.systemProxyEnabled) { setSystemProxy(true, settings); saveSettings(settings) }
+      setSystemProxy(true, settings); saveSettings(settings)
       if (settings.statsEnabled) startStats()
       return true
     }
@@ -225,7 +225,6 @@ async function state() {
     engineOwned: Boolean(engine && !engine.killed),
     statsRunning: Boolean(stats && !stats.killed),
     autostart: Boolean(settings.autostart),
-    systemProxy: Boolean(settings.systemProxyEnabled),
     reportAvailable: fs.existsSync(reportFile)
   }
 }
@@ -246,7 +245,6 @@ async function handle(request, response) {
     if (request.method === 'POST' && url.pathname === '/api/setting') {
       const settings = loadSettings()
       if (body.name === 'autostart') setAutostart(Boolean(body.value), settings)
-      else if (body.name === 'systemProxy') { if (body.value && !(await controllerAlive())) throw new Error('请先启动代理服务'); setSystemProxy(Boolean(body.value), settings) }
       else if (body.name === 'stats') { if (body.value) { if (!(await controllerAlive())) throw new Error('请先启动代理服务'); startStats() } else stopStats(); settings.statsEnabled = Boolean(body.value) }
       else throw new Error('设置项无效')
       saveSettings(settings); sendJson(response, 200, { ok: true, state: await state() }); return
@@ -260,9 +258,22 @@ const server = http.createServer((request, response) => handle(request, response
 server.listen(port, '127.0.0.1', () => console.log(`Mihomo control bridge listening on 127.0.0.1:${port}`))
 const saved = loadSettings()
 if (saved.statsEnabled) controllerAlive().then(alive => { if (alive) startStats() }).catch(() => {})
-function cleanup() { const settings = loadSettings(); if (settings.systemProxyEnabled) { try { setSystemProxy(false, settings); saveSettings(settings) } catch {} }; stopStats(); if (engine) engine.kill(); server.close() }
+let proxySyncBusy = false
+async function syncSystemProxy() {
+  if (proxySyncBusy) return
+  proxySyncBusy = true
+  try {
+    const alive = await controllerAlive()
+    const settings = loadSettings()
+    if (alive && !settings.systemProxyEnabled) { setSystemProxy(true, settings); saveSettings(settings) }
+    if (!alive && settings.systemProxyEnabled) { setSystemProxy(false, settings); saveSettings(settings) }
+  } catch {} finally { proxySyncBusy = false }
+}
+const proxySyncTimer = setInterval(syncSystemProxy, 1200)
+syncSystemProxy()
+function cleanup() { clearInterval(proxySyncTimer); const settings = loadSettings(); if (settings.systemProxyEnabled) { try { setSystemProxy(false, settings); saveSettings(settings) } catch {} }; stopStats(); if (engine) engine.kill(); server.close() }
 process.on('SIGINT', () => { cleanup(); process.exit(0) })
 process.on('SIGTERM', () => { cleanup(); process.exit(0) })
 process.on('exit', cleanup)
 
-module.exports = { normalize: value => String(value || '').trim(), readReg }
+module.exports = { normalize: value => String(value || '').trim() }

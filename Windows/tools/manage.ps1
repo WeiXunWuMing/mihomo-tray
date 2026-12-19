@@ -79,7 +79,7 @@ try {
             if (!(Test-Path -LiteralPath "$root\zashboard\dist\index.html")) {throw '缺少本地面板。'}
             Start-ControlHelper | Out-Null
             Write-Host '保留本窗口。双击 Panel.cmd 打开面板。在本窗口按 Ctrl+C 停止。' -ForegroundColor Cyan
-            Write-Host '只在应用内设置代理 127.0.0.1:17901。'
+            Write-Host '代理服务启动后会自动将 Windows 系统代理设为 127.0.0.1:17901，停止时恢复原设置。'
             & $exe -d $root -f $file
             if ($LASTEXITCODE) {throw '独立版已退出。'}
         }

@@ -32,6 +32,7 @@ async function request(pathname, tokenValue) {
     assert.equal(state.status, 200)
     assert.equal(state.body.configured, false)
     assert.equal(typeof state.body.engineRunning, 'boolean')
+    assert.equal('systemProxy' in state.body, false)
     assert.equal((await request('/api/config', token)).body.content, '')
     console.log('PASS: control bridge loopback auth and read-only state')
   } finally {
