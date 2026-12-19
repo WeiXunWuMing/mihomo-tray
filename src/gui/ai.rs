@@ -195,7 +195,7 @@ impl Page {
         // A trial belongs to one immutable rule and profile snapshot.
         if self.trial.take().is_some() {
             self.system_note
-                .get_or_insert_with(|| "试用已结束，请移除应用中的临时代理。".into());
+                .get_or_insert_with(|| "试用已结束，请关闭试用窗口并移除应用中的临时代理。".into());
         }
         self.refresh_policy();
         self.bind_error = None;
@@ -880,6 +880,7 @@ impl Page {
         let relay = self.relay.as_ref()?;
         if let Some(trial) = &mut self.trial {
             let mut close = false;
+            let mut open = false;
             ui.horizontal(|ui| {
                 ui.label(design::card_title(format!("试用 · VPN {port}")));
                 let url = format!("http://{}", trial.address);
@@ -887,7 +888,7 @@ impl Page {
                 right(ui, |ui| {
                     close = ui
                         .button("结束试用")
-                        .on_hover_text("断开试用连接，请同时移除应用里的试用入口")
+                        .on_hover_text("请先关闭试用窗口，移除应用中的临时代理。结束后将断开试用连接。")
                         .clicked();
                     if ui
                         .button(if self.copied_trial {
@@ -901,6 +902,9 @@ impl Page {
                         ui.ctx().copy_text(url);
                         self.copied_trial = true;
                     }
+                    open = ui.button("打开试用窗口")
+                        .on_hover_text("用独立的 Edge InPrivate 窗口试用当前 VPN。不会修改系统代理。结束试用前请先关此窗口。")
+                        .clicked();
                 });
             });
             ui.horizontal(|ui| {
@@ -927,6 +931,13 @@ impl Page {
             if close {
                 self.trial = None;
                 self.refresh_policy();
+            } else if open {
+                return Some((|| {
+                    ensure!(trial.relay.running(), "试用入口已停止，请重新试用");
+                    let vpn = self.vpn.as_ref().context("VPN 已离线")?;
+                    open_edge(vpn, Some(trial.address))?;
+                    Ok("已请求打开 Edge 试用窗口，结束试用前请先关此窗口".into())
+                })());
             }
             return None;
         }
@@ -1054,7 +1065,7 @@ impl Page {
                         .clicked()
                     {
                         message = self.vpn.as_ref().map(|vpn| {
-                            open_edge(&vpn.local).map(|_| "已请求打开独立 Edge 窗口".to_owned())
+                            open_edge(vpn, None).map(|_| "已请求打开独立 Edge 窗口".to_owned())
                         });
                     }
                     if ui
@@ -1232,26 +1243,54 @@ fn input(ui: &mut Ui, width: f32, label: &'static str, value: &mut String, passw
     .changed()
 }
 
-fn open_edge(vpn: &relay::Hop) -> Result<()> {
+fn open_edge(vpn: &Vpn, trial: Option<std::net::SocketAddr>) -> Result<()> {
     let exe = ["ProgramFiles(x86)", "ProgramFiles"]
         .iter()
         .filter_map(std::env::var_os)
         .map(|base| std::path::PathBuf::from(base).join(r"Microsoft\Edge\Application\msedge.exe"))
         .find(|path| path.is_file())
         .context("未找到 Edge，请复制入口到应用的 HTTPS 代理设置")?;
-    let profile = std::env::var_os("LOCALAPPDATA").context("找不到浏览器数据目录")?;
-    let profile = std::path::PathBuf::from(profile).join(r"MihomoDock\Edge");
-    let first = if vpn.socks5 { "socks5" } else { "http" };
-    std::process::Command::new(exe)
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .arg(format!(
-            "--proxy-server=http={first}://{};https=http://{ENTRY}",
-            vpn.address
-        ))
-        .args(["--no-first-run", "--new-window", "about:blank"])
+    edge_command(&exe, vpn, trial)?
         .spawn()
         .context("启动 Edge 失败")?;
     Ok(())
+}
+
+fn edge_command(
+    exe: &std::path::Path,
+    vpn: &Vpn,
+    trial: Option<std::net::SocketAddr>,
+) -> Result<std::process::Command> {
+    let mut cmd = std::process::Command::new(exe);
+    let (profile, entry) = if let Some(address) = trial {
+        // Edge can reuse an existing profile's process and ignore a changed proxy.
+        ensure!(
+            address.ip().is_loopback() && address.port() != 0,
+            "试用入口无效"
+        );
+        cmd.args(["--inprivate", "--disable-background-mode", "--disable-quic"]);
+        let dir = format!("MihomoDock-Trial-{}-{}", std::process::id(), address.port());
+        (std::env::temp_dir().join(dir), address.to_string())
+    } else {
+        let profile = std::env::var_os("LOCALAPPDATA").context("找不到浏览器数据目录")?;
+        (
+            std::path::PathBuf::from(profile).join(r"MihomoDock\Edge"),
+            ENTRY.to_owned(),
+        )
+    };
+    let hop = if trial.is_some() {
+        vpn.first()?
+    } else {
+        &vpn.local
+    };
+    let first = if hop.socks5 { "socks5" } else { "http" };
+    cmd.arg(format!("--user-data-dir={}", profile.display()))
+        .arg(format!(
+            "--proxy-server=http={first}://{};https=http://{entry}",
+            hop.address
+        ))
+        .args(["--no-first-run", "--new-window", "about:blank"]);
+    Ok(cmd)
 }
 
 #[cfg(test)]

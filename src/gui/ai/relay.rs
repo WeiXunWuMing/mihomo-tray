@@ -427,11 +427,17 @@ impl Hop {
     ) -> Result<Option<String>> {
         let controller = self.controller.as_ref().context("没有已验证的本机控制器")?;
         ensure!(controller.endpoint.is_local(), "仅允许本机控制器");
-        let client = crate::mihomo_api::MihomoClient::new(
-            controller.endpoint.clone(),
-            controller.secret.clone(),
-        )
-        .with_timeout(Duration::from_millis(800));
+        let mut api = controller.endpoint.clone();
+        if api.host.eq_ignore_ascii_case("localhost") {
+            api = Endpoint::local(api.port);
+            if !crate::listeners::owns_loopback(api.socket_addr().unwrap(), self.pid)? {
+                api = Endpoint::new("::1", api.port);
+            }
+        }
+        let controller_address = api.socket_addr().context("无法核对控制器地址")?;
+        let pid = self.pid;
+        let client = crate::mihomo_api::MihomoClient::new(api, controller.secret.clone())
+            .with_timeout(Duration::from_millis(800));
         let exits = self.exits.clone();
         let inbound = self.address.port();
         // CONNECT can acknowledge before the tracker appears. Look up this socket only,
@@ -449,6 +455,10 @@ impl Hop {
                 ensure!(
                     !cancel.is_closed() && allowed.load(Ordering::Acquire),
                     "已取消二跳核验"
+                );
+                ensure!(
+                    crate::listeners::owns_loopback(controller_address, pid)?,
+                    "VPN 控制器归属已变化，请重新检测"
                 );
                 let snapshot = client.connections().context("无法读取本机代理的连接状态")?;
                 if let Some(result) = socket_route(&snapshot, source, inbound, &endpoint, &exits) {
@@ -505,14 +515,10 @@ impl Hop {
                 .await
                 .context("本机代理连接失败")?,
         );
-        if self.controller.is_none() {
-            if let SocketAddr::V4(addr) = self.address {
-                ensure!(
-                    crate::listeners::owns_loopback(*addr.ip(), addr.port(), self.pid)?,
-                    "本机代理端口归属已变化，请重新确认 VPN"
-                );
-            }
-        }
+        ensure!(
+            crate::listeners::owns_loopback(self.address, self.pid)?,
+            "本机代理端口归属已变化，请重新确认 VPN"
+        );
         negotiate(
             &mut stream,
             self.socks5,
@@ -1176,15 +1182,36 @@ mod tests {
     fn replaced_vpn_listener_receives_no_handshake_between_scans() {
         runtime().unwrap().block_on(async {
             let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut old = vpn(server.local_addr().unwrap(), false);
             old.local.pid += 1;
+            for linked in [false, true] {
+                old.local.controller = linked.then(|| ControllerInfo {
+                    endpoint: Endpoint::local(api.local_addr().unwrap().port()),
+                    secret: None,
+                    version: None,
+                });
+                let err = old
+                    .test(&profile(false), &Arc::new(AtomicBool::new(true)))
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("归属"));
+                let mut peer = server.accept().await.unwrap().0;
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            }
             let err = old
-                .test(&profile(false), &Arc::default())
+                .local
+                .verify_route(
+                    server.local_addr().unwrap(),
+                    Endpoint::new("isp.example", 12345),
+                    &Arc::new(AtomicBool::new(true)),
+                )
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("归属"));
-            let mut peer = server.accept().await.unwrap().0;
-            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            assert!(err.to_string().contains("控制器归属"));
+            assert!(timeout(Duration::from_millis(50), api.accept())
+                .await
+                .is_err());
         });
     }
 
@@ -1571,6 +1598,7 @@ proxy-groups:
             assert!(unclear.route("chatgpt.com", Target::Isp, true).is_err());
 
             let mut local = linked.uplink.unwrap().unwrap();
+            local.pid = std::process::id();
             local.verify_always = false;
             assert!(!local.needs_consent(&profile(false)));
             let mut routes = Routes::default();
@@ -1625,7 +1653,7 @@ proxy-groups:
                     "AI":{"type":"Selector","now":"vpn-node","all":["vpn-node","hk-02"]}
                 }}));
             let mut base = Some(base);
-            let vpn = if standalone {
+            let mut vpn = if standalone {
                 base = None;
                 report.listeners.retain(|l| l.pid != 123);
                 report.controllers.remove(0);
@@ -1637,6 +1665,10 @@ proxy-groups:
                 Vpn::discover(&report, Some(&primary), Some(&front))
             }
             .unwrap();
+            vpn.local.pid = std::process::id();
+            if let Ok(Some(first)) = &mut vpn.uplink {
+                first.pid = std::process::id();
+            }
             let mut routes = Routes::default();
             routes.put(Target::Isp, profile(false)).unwrap();
             routes.put(Target::Residential, profile(true)).unwrap();
@@ -1726,6 +1758,7 @@ proxy-groups:
             }
             page.discover(Some(&report), Some(&front), None);
             page.runtime = Some(rt);
+            page.vpn.as_mut().unwrap().local.pid = std::process::id();
             let hop = page.vpn.as_ref().unwrap().local.clone();
             Arc::make_mut(&mut page.saved)
                 .put(Target::Isp, profile(false))
@@ -1754,6 +1787,11 @@ proxy-groups:
                         verified_connect(&vpn, &ctl, host, false, "vpn-node").await;
                     }
                 }
+                if failure == Some("post") {
+                    drop(vpn.accept().await.unwrap());
+                }
+                // Keep the simulated VPN listening through the activation ownership check.
+                vpn
             });
             let start = Instant::now();
             let mut applied = false;
@@ -1985,6 +2023,7 @@ proxy-groups:
         assert_eq!(page.policy("direct.openai.com"), None);
         let buttons = screen(&mut page);
         assert!(buttons.iter().any(|s| s == "测 ChatGPT"));
+        assert!(buttons.iter().any(|s| s == "打开试用窗口"));
         assert!(!buttons
             .iter()
             .any(|s| s == "打开分流窗口" || s == "系统接入" || s == "复制入口"));
@@ -2017,6 +2056,42 @@ proxy-groups:
         assert!(!token.load(Ordering::Acquire));
         assert!(!page.enhanced() && page.relay.is_none());
         assert!(page.assisted.iter().all(|n| *n == 0));
+    }
+
+    #[test]
+    fn trial_edge_uses_its_own_profile_and_only_the_front_vpn() {
+        use super::super::edge_command;
+        let (report, primary, front) = linked_fixture(7891, 7890, 9092);
+        let linked = Vpn::discover(&report, Some(&primary), Some(&front)).unwrap();
+        let args = |trial: Option<SocketAddr>| {
+            edge_command(std::path::Path::new("msedge.exe"), &linked, trial)
+                .unwrap()
+                .get_args()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let regular = args(None);
+        let first = args(Some("127.0.0.1:33001".parse().unwrap()));
+        let next = args(Some("127.0.0.1:33002".parse().unwrap()));
+        let profile = |args: &[String]| {
+            args.iter()
+                .find(|s| s.starts_with("--user-data-dir="))
+                .unwrap()
+                .clone()
+        };
+        assert_ne!(profile(&first), profile(&regular));
+        assert_ne!(profile(&first), profile(&next));
+        assert!(regular.contains(&format!(
+            "--proxy-server=http=http://127.0.0.1:7891;https=http://{ENTRY}"
+        )));
+        assert!(first.contains(
+            &"--proxy-server=http=http://127.0.0.1:7890;https=http://127.0.0.1:33001".into()
+        ));
+        assert!(first.iter().any(|a| a == "--inprivate"));
+        assert_eq!(first.last().unwrap(), "about:blank");
+        assert!(!first
+            .iter()
+            .any(|s| s.contains(":7891") || s.contains(ENTRY)));
     }
 
     #[test]
@@ -2062,7 +2137,9 @@ proxy-groups:
         drop(blocked);
         front.rules =
             RoutingRulesSnapshot::from_api(&json!({"rules":[{"type":"Match","proxy":"vpn-node"}]}));
-        let linked = Vpn::discover(&report, Some(&primary), Some(&front)).unwrap();
+        let mut linked = Vpn::discover(&report, Some(&primary), Some(&front)).unwrap();
+        linked.local.pid = std::process::id();
+        linked.uplink.as_mut().unwrap().as_mut().unwrap().pid = std::process::id();
         assert_eq!(
             linked.route("chatgpt.com", Target::Isp, false).unwrap().1,
             Target::LocalDefault

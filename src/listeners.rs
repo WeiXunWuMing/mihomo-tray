@@ -152,7 +152,6 @@ fn ipv4_listeners(buffer: &[u8], count: usize) -> impl Iterator<Item = Tcp4Row> 
     ipv4_rows(buffer, count).filter(|row| row.state == MIB_TCP_STATE_LISTEN)
 }
 
-// Only invoked by the migration check. Discard remote addresses and paths here.
 #[cfg(all(windows, feature = "gui"))]
 #[test]
 fn connected_loopback_clients_are_grouped_by_pid() {
@@ -164,6 +163,7 @@ fn connected_loopback_clients_are_grouped_by_pid() {
     assert!(clients[0].ends_with(&format!("({})", std::process::id())));
 }
 
+// Only invoked by the migration check. Discard remote addresses and paths here.
 #[cfg(all(windows, feature = "gui"))]
 pub(crate) fn loopback_clients(port: u16) -> anyhow::Result<Vec<String>> {
     const TCP_TABLE_OWNER_PID_CONNECTIONS: i32 = 4;
@@ -196,23 +196,50 @@ pub(crate) fn loopback_clients(port: u16) -> anyhow::Result<Vec<String>> {
 
 // Recheck only local listeners, without opening processes or reading active connections.
 #[cfg(all(windows, feature = "gui"))]
-pub(crate) fn owns_loopback(ip: Ipv4Addr, port: u16, pid: u32) -> anyhow::Result<bool> {
-    let buffer = read_table(AF_INET, TCP_TABLE_OWNER_PID_LISTENER)?;
+pub(crate) fn owns_loopback(address: std::net::SocketAddr, pid: u32) -> anyhow::Result<bool> {
+    let family = if address.is_ipv4() { AF_INET } else { AF_INET6 };
+    let mut found = false;
+    let mut conflict = false;
+    visit_listeners(family, |ip, port, owner| {
+        if address.port() == port && (ip == address.ip() || ip.is_unspecified()) {
+            found = true;
+            conflict |= owner != pid;
+        }
+    })?;
+    Ok(address.ip().is_loopback() && found && !conflict)
+}
+
+#[cfg(windows)]
+fn visit_listeners(family: u32, mut visit: impl FnMut(IpAddr, u16, u32)) -> anyhow::Result<()> {
+    let buffer = read_table(family, TCP_TABLE_OWNER_PID_LISTENER)?;
     if buffer.len() < 4 {
-        return Ok(false);
+        return Ok(());
     }
     let count = u32::from_ne_bytes(buffer[..4].try_into().unwrap()) as usize;
-    let mut found = false;
-    for row in ipv4_listeners(&buffer, count) {
-        let addr = Ipv4Addr::from(row.local_addr.to_ne_bytes());
-        if network_port(row.local_port) == port && (ip == addr || addr.is_unspecified()) {
-            if row.pid != pid {
-                return Ok(false);
+    if family == AF_INET {
+        for row in ipv4_listeners(&buffer, count) {
+            let address = Ipv4Addr::from(row.local_addr.to_ne_bytes());
+            visit(address.into(), network_port(row.local_port), row.pid);
+        }
+    } else {
+        for bytes in buffer[4..]
+            .as_chunks::<{ std::mem::size_of::<Tcp6Row>() }>()
+            .0
+            .iter()
+            .take(count)
+        {
+            // SAFETY: each chunk is one full row of integer fields, possibly unaligned.
+            let row = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<Tcp6Row>()) };
+            if row.state == MIB_TCP_STATE_LISTEN {
+                visit(
+                    Ipv6Addr::from(row.local_addr).into(),
+                    network_port(row.local_port),
+                    row.pid,
+                );
             }
-            found = true;
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -220,55 +247,21 @@ fn listeners_for_family(
     address_family: u32,
     process_cache: &mut HashMap<u32, (Option<String>, Option<String>)>,
 ) -> anyhow::Result<Vec<Listener>> {
-    let buffer = read_table(address_family, TCP_TABLE_OWNER_PID_LISTENER)?;
-    if buffer.len() < 4 {
-        return Ok(Vec::new());
-    }
-    let count = u32::from_ne_bytes(buffer[..4].try_into().unwrap()) as usize;
     let mut listeners = Vec::new();
-
-    if address_family == AF_INET {
-        for row in ipv4_listeners(&buffer, count) {
-            let address = Ipv4Addr::from(row.local_addr.to_ne_bytes());
-            let (process, executable) = process_cache
-                .entry(row.pid)
-                .or_insert_with(|| process_details(row.pid))
-                .clone();
-            listeners.push(Listener {
-                address: address.to_string(),
-                port: network_port(row.local_port),
-                pid: row.pid,
-                proxy_process: process.as_deref().is_some_and(is_proxy_process),
-                process,
-                executable,
-            });
-        }
-    } else {
-        let row_size = std::mem::size_of::<Tcp6Row>();
-        for index in 0..count {
-            let offset = 4 + index * row_size;
-            let Some(bytes) = buffer.get(offset..offset + row_size) else {
-                break;
-            };
-            let row = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const Tcp6Row) };
-            if row.state != MIB_TCP_STATE_LISTEN {
-                continue;
-            }
-            let address = Ipv6Addr::from(row.local_addr);
-            let (process, executable) = process_cache
-                .entry(row.pid)
-                .or_insert_with(|| process_details(row.pid))
-                .clone();
-            listeners.push(Listener {
-                address: address.to_string(),
-                port: network_port(row.local_port),
-                pid: row.pid,
-                proxy_process: process.as_deref().is_some_and(is_proxy_process),
-                process,
-                executable,
-            });
-        }
-    }
+    visit_listeners(address_family, |address, port, pid| {
+        let (process, executable) = process_cache
+            .entry(pid)
+            .or_insert_with(|| process_details(pid))
+            .clone();
+        listeners.push(Listener {
+            address: address.to_string(),
+            port,
+            pid,
+            proxy_process: process.as_deref().is_some_and(is_proxy_process),
+            process,
+            executable,
+        });
+    })?;
     Ok(listeners)
 }
 
@@ -319,6 +312,17 @@ pub fn listener_endpoints(listeners: &[Listener]) -> Vec<Endpoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "gui"))]
+    #[test]
+    fn listener_ownership_is_checked_in_the_correct_address_family() {
+        for host in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = std::net::TcpListener::bind(host).unwrap();
+            let addr = listener.local_addr().unwrap();
+            assert!(owns_loopback(addr, std::process::id()).unwrap());
+            assert!(!owns_loopback(addr, std::process::id() + 1).unwrap());
+        }
+    }
 
     #[test]
     fn classifies_known_proxy_processes() {

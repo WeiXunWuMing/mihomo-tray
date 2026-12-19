@@ -487,7 +487,6 @@ impl Entry {
             }
             None
         } else {
-            // Plain entries need the IPv4 listener check in Hop::connect.
             if !vpn.address.is_ipv4() || vpn.pid <= 4 || vpn.pid == std::process::id() {
                 return None;
             }
@@ -523,12 +522,10 @@ impl Session {
     pub fn start(runtime: &Runtime, vpn: &Hop, original: State) -> Result<Self> {
         let entry = Entry::from_hop(vpn).context("请检查本机 VPN 入口和规则")?;
         let body = script(&original, vpn.address, vpn.socks5)?;
-        if let (Some(pid), SocketAddr::V4(addr)) = (entry.plain_pid, entry.address) {
-            ensure!(
-                crate::listeners::owns_loopback(*addr.ip(), addr.port(), pid)?,
-                "VPN 端口归属已变化，请重新检测"
-            );
-        }
+        ensure!(
+            crate::listeners::owns_loopback(entry.address, vpn.pid)?,
+            "VPN 端口归属已变化，请重新检测"
+        );
         recover()?;
         ensure!(
             session_state()? == original,
