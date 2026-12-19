@@ -439,7 +439,7 @@ impl Page {
             for (i, column) in columns.iter_mut().enumerate() {
                 design::card_frame(column.style()).show(column, |ui| {
                     ui.set_min_width(ui.available_width());
-                    if let Some(result) = ui.push_id(i, |ui| self.card(ui, i)).inner {
+                    if let Some(result) = ui.push_id(i, |ui| self.card(ui, i, data)).inner {
                         message = Some(result);
                     }
                 });
@@ -657,7 +657,7 @@ impl Page {
         message
     }
 
-    fn card(&mut self, ui: &mut Ui, i: usize) -> Option<Result<String>> {
+    fn card(&mut self, ui: &mut Ui, i: usize, data: &AppData) -> Option<Result<String>> {
         let line = LINES[i];
         let saved = self.saved.profiles.get(&line);
         let card = &mut self.cards[i];
@@ -680,7 +680,24 @@ impl Page {
             } else {
                 "住宅代理"
             }));
-            if self.saved.default == Some(line) {
+            let previous = data
+                .discovery
+                .as_ref()
+                .filter(|_| {
+                    self.vpn
+                        .as_ref()
+                        .is_some_and(|v| matches!(v.uplink, Ok(Some(_))))
+                })
+                .and_then(|report| prior_proxy(profile, &report.config_routing.proxies));
+            if let Some((protocol, port)) = previous {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("原配置 {protocol} {port}"),
+                )
+                .on_hover_text(
+                    "旧配置中同一地址的协议或端口不同。请核对服务商给的参数，测延迟通过后再保存。",
+                );
+            } else if self.saved.default == Some(line) {
                 ui.colored_label(ui.visuals().hyperlink_color, "默认");
             } else if saved.is_some() {
                 ui.weak("已保存");
@@ -921,7 +938,7 @@ impl Page {
                             .on_hover_text("核验 VPN 节点及二级代理握手，未测试 TLS、网页或账号。");
                     }
                     Some(Err(err)) => {
-                        ui.add(egui::Label::new(RichText::new(format!("上次检测失败 · {err:#}"))
+                        ui.add(egui::Label::new(RichText::new(format!("上次检测 · {err:#}"))
                             .color(ui.visuals().error_fg_color)).truncate())
                             .on_hover_text(format!("{err:#}"));
                     }
@@ -1213,6 +1230,34 @@ impl Page {
         }
         message
     }
+}
+
+// Show only a unique same-host reference. Never import or probe the old account.
+fn prior_proxy(
+    profile: &Profile,
+    proxies: &[crate::routing::UpstreamDefinition],
+) -> Option<(&'static str, u16)> {
+    let current = profile.endpoint().ok()?;
+    let mut candidates = proxies.iter().filter(|p| {
+        !p.disabled
+            && !p.is_group
+            && p.dialer_proxy.is_some()
+            && p.endpoint
+                .as_ref()
+                .is_some_and(|e| e.host.eq_ignore_ascii_case(&current.host))
+    });
+    let proxy = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let socks = match proxy.kind.to_ascii_lowercase().as_str() {
+        "socks5" => true,
+        "http" => false,
+        _ => return None,
+    };
+    let port = proxy.endpoint.as_ref()?.port;
+    (socks != profile.socks5 || port != current.port)
+        .then_some((if socks { "SOCKS5" } else { "HTTP" }, port))
 }
 
 fn windows_http_port(report: &crate::discovery::DiscoveryReport) -> Option<u16> {

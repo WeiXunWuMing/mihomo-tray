@@ -652,11 +652,18 @@ async fn negotiate(
     let bytes = header(stream).await?;
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut response = httparse::Response::new(&mut fields);
-    ensure!(response.parse(&bytes)?.is_complete(), "HTTP 响应不完整");
+    ensure!(
+        response
+            .parse(&bytes)
+            .context("HTTP 响应无效，请核对协议和端口")?
+            .is_complete(),
+        "HTTP 响应不完整"
+    );
     match response.code {
         Some(200..=299) => Ok(()),
         Some(407) => bail!("HTTP 代理认证失败"),
-        _ => bail!("HTTP 代理拒绝连接"),
+        Some(code) => bail!("HTTP 代理拒绝连接（{code}）"),
+        None => bail!("HTTP 响应缺少状态码"),
     }
 }
 
@@ -664,10 +671,14 @@ async fn header(stream: &mut Tunnel) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(512);
     let mut input = stream.take(16 * 1024);
     while !bytes.ends_with(b"\r\n\r\n") {
-        ensure!(
-            input.read_until(b'\n', &mut bytes).await? != 0,
-            "无效或过大的 HTTP 头"
-        );
+        ensure!(input.limit() != 0, "HTTP 头超出 16 KiB 上限");
+        if input.read_until(b'\n', &mut bytes).await? == 0 {
+            ensure!(
+                !bytes.is_empty(),
+                "对端未返回 HTTP 数据就断开，请核对协议和端口"
+            );
+            bail!("对端在 HTTP 头接收完整前断开");
+        }
     }
     Ok(bytes)
 }
@@ -1000,8 +1011,14 @@ impl Relay {
                     "{host} 由 VPN 直连，无法验证双跳"
                 );
             }
-            for host in CHECK_HOSTS {
-                let (_, verified) = plan.open(host, 443).await.with_context(|| host)?;
+            for [host, label] in [
+                [CHECK_HOSTS[0], "网页隧道失败"],
+                [CHECK_HOSTS[1], "网页隧道已建立，API 隧道失败"],
+            ] {
+                let (_, verified) = plan
+                    .open(host, 443)
+                    .await
+                    .with_context(|| format!("{label}（{host}）"))?;
                 ensure!(verified, "{host} 未核验 VPN 节点");
             }
             Ok(())
@@ -1529,6 +1546,30 @@ proxy-groups:
         assert!(local_dialer(&report).unwrap().is_none());
     }
 
+    #[test]
+    fn old_protocol_hint_requires_one_matching_dialer_and_changes_nothing() {
+        use super::super::prior_proxy;
+        let (report, _, _) = linked_fixture(7891, 7890, 9092);
+        let mut nodes = report.config_routing.proxies;
+        let mut draft = profile(false);
+        assert_eq!(prior_proxy(&draft, &nodes), None);
+        draft.host = "EXIT.example".into();
+        let before = draft.clone();
+        assert_eq!(prior_proxy(&draft, &nodes), Some(("SOCKS5", 1111)));
+        assert!(draft == before);
+        draft.port = "1111".into();
+        assert_eq!(prior_proxy(&draft, &nodes), Some(("SOCKS5", 1111)));
+        draft.socks5 = true;
+        assert_eq!(prior_proxy(&draft, &nodes), None);
+        draft.port = "2222".into();
+        assert_eq!(prior_proxy(&draft, &nodes), Some(("SOCKS5", 1111)));
+        nodes.push(nodes[0].clone());
+        assert_eq!(prior_proxy(&draft, &nodes), None);
+        nodes[0].disabled = true;
+        nodes[2].dialer_proxy = None;
+        assert_eq!(prior_proxy(&draft, &nodes), None);
+    }
+
     async fn verified_connect(
         first: &TcpListener,
         ctl: &TcpListener,
@@ -1536,6 +1577,11 @@ proxy-groups:
         socks: bool,
         leaf: &str,
     ) {
+        let mut peer = verified_first_hop(first, ctl, leaf).await;
+        accept_hop(&mut peer, socks, true, host, 443).await;
+    }
+
+    async fn verified_first_hop(first: &TcpListener, ctl: &TcpListener, leaf: &str) -> Tunnel {
         let port = first.local_addr().unwrap().port();
         let (peer, source) = first.accept().await.unwrap();
         let mut peer = BufReader::new(peer);
@@ -1559,7 +1605,7 @@ proxy-groups:
         )
         .await
         .unwrap();
-        accept_hop(&mut peer, socks, true, host, 443).await;
+        peer
     }
 
     #[test]
@@ -2027,6 +2073,15 @@ proxy-groups:
         assert!(!buttons
             .iter()
             .any(|s| s == "打开分流窗口" || s == "系统接入" || s == "复制入口"));
+        // The edit controls and old settings hint must fit alongside a trial error.
+        page.cards[0].editing = true;
+        page.cards[0].draft = profile(false);
+        page.cards[0].draft.host = "exit.example".into();
+        page.trial.as_mut().unwrap().result = Some(Err(anyhow::anyhow!(
+            "网页隧道已建立，API 隧道失败（api.openai.com）: 二级代理连接失败: 对端未返回 HTTP 数据就断开，请核对协议和端口"
+        )));
+        assert!(screen(&mut page).iter().any(|s| s == "测 ChatGPT"));
+        page.cards[0].editing = false;
         let previous = page.verification.clone();
         page.set_verification(false);
         assert!(!page.enhanced());
@@ -2134,6 +2189,7 @@ proxy-groups:
         let check = blocked.check.take().unwrap();
         let err = rt.block_on(check).unwrap().unwrap_err();
         assert!(err.to_string().contains("api.openai.com"));
+        assert!(!err.to_string().contains("网页隧道已建立"));
         drop(blocked);
         front.rules =
             RoutingRulesSnapshot::from_api(&json!({"rules":[{"type":"Match","proxy":"vpn-node"}]}));
@@ -2152,7 +2208,19 @@ proxy-groups:
         let check = trial.check.take().unwrap();
         rt.block_on(async {
             timeout(Duration::from_secs(6), async {
-                for host in ["chatgpt.com", "api.openai.com"] {
+                verified_connect(&first, &ctl, CHECK_HOSTS[0], false, "vpn-node").await;
+                let mut api = verified_first_hop(&first, &ctl, "vpn-node").await;
+                assert!(header(&mut api)
+                    .await
+                    .unwrap()
+                    .starts_with(b"CONNECT api.openai.com:443 "));
+                drop(api);
+                let error = format!("{:#}", check.await.unwrap().unwrap_err());
+                assert!(error.contains("网页隧道已建立，API 隧道失败"), "{error}");
+                assert!(error.contains("未返回 HTTP 数据"), "{error}");
+                assert!(!error.contains("dXNlcjpwYXNz"));
+                let check = tokio::spawn(trial.relay.check_chatgpt());
+                for host in CHECK_HOSTS {
                     verified_connect(&first, &ctl, host, false, "vpn-node").await;
                 }
                 check.await.unwrap().unwrap();
@@ -2427,6 +2495,36 @@ proxy-groups:
             assert_eq!(header(stream).await.unwrap(), expected.as_bytes());
             stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
         }
+    }
+
+    #[test]
+    fn http_tunnel_reports_partial_headers_limits_and_status_separately() {
+        runtime().unwrap().block_on(async {
+            for (bytes, expected) in [
+                (b"HTTP/1.1 200 OK\r\nX: private".to_vec(), "接收完整前断开"),
+                (vec![b'x'; 16 * 1024], "16 KiB"),
+                (b"private\r\n\r\n".to_vec(), "HTTP 响应无效"),
+                (b"HTTP/1.1 407 private\r\n\r\n".to_vec(), "代理认证失败"),
+                (b"HTTP/1.1 503 private\r\n\r\n".to_vec(), "503"),
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let vpn = vpn(listener.local_addr().unwrap(), false);
+                let server = tokio::spawn(async move {
+                    let mut peer = BufReader::new(listener.accept().await.unwrap().0);
+                    accept_hop(&mut peer, false, false, "isp.example", 12345).await;
+                    header(&mut peer).await.unwrap();
+                    peer.write_all(&bytes).await.unwrap();
+                });
+                let err = vpn
+                    .test(&profile(false), &Arc::default())
+                    .await
+                    .unwrap_err();
+                let message = format!("{err:#}");
+                assert!(message.contains(expected), "{message}");
+                assert!(!message.contains("private"));
+                server.await.unwrap();
+            }
+        });
     }
 
     #[test]
