@@ -34,7 +34,7 @@ Windows 模板先处理下载域名，再处理下载规则集，然后处理 AI
 
 ## 面板控制中心
 
-打开 Zashboard 时，右下角会出现“设置”按钮。这里可以导入普通或 WMSXWD 订阅、保存 ISP / 住宅代理、启动或停止本工具的 Mihomo、设置当前用户开机自启、切换 Windows 系统代理、开启流量统计，并查看或编辑完整 `private/config.yaml`。
+首次启动没有配置时会先生成只含 `DIRECT` 的临时基础配置，因此可以先启动 Start.cmd 和 Panel.cmd，再在 Zashboard 右下角“设置”中导入普通或 WMSXWD 订阅。这里还可以保存 ISP / 住宅代理、启动或停止本工具的 Mihomo、设置当前用户开机自启、切换 Windows 系统代理、开启流量统计，并查看或编辑完整 `private/config.yaml`。
 
 配置编辑会先执行官方内核校验，代理运行时禁止覆盖配置。所有控制接口只绑定 `127.0.0.1`，凭据不会发送到网络。系统代理开关默认关闭，关闭时恢复开启前的 Windows 代理设置。
 ## Clash Verge Rev

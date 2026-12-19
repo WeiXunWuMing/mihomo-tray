@@ -55,7 +55,7 @@ function Read-MaskedValue([string]$Prompt) {
 try {
     if ($Action -eq 'Menu') {
         Write-Host 'Mihomo    /    独立版 · 本机专用' -ForegroundColor Cyan
-        if (!$config) {Write-Host '首次使用请先选 3 导入自己的节点，然后选 4 添加 ISP 或住宅。' -ForegroundColor Yellow}
+        if (!$config) {Write-Host '首次使用可直接选 1 启动，再用 Zashboard 右下角“设置”导入订阅和代理服务商。' -ForegroundColor Yellow}
         Write-Host '1  启动独立内核    2  打开 Zashboard    3  导入或更新节点    4  ISP 或住宅代理    5  流量统计'
         $choice=@{'1'='Run';'2'='Panel';'3'='Import';'4'='Egress';'5'='Stats'}[(Read-Host '输入编号，直接回车退出')]
         if (!$choice) {return}
@@ -64,7 +64,13 @@ try {
     switch ($Action) {
         'Run' {
             if (Get-LabListener) {Write-Host '独立内核正在运行。选 2 打开面板。'; break}
-            if(!$config){throw '请先双击 Mihomo.cmd 并选 3 导入自己的订阅。'}
+            if(!$config){
+                Protect-ConfigFolder
+                '' | & "$PSScriptRoot\node.exe" "$PSScriptRoot\import.cjs" bootstrap
+                if($LASTEXITCODE){throw '无法创建面板初始化配置。'}
+                $config=[IO.File]::ReadAllText($file)
+                Write-Host '首次启动已创建临时基础配置。请在 Zashboard 设置中导入自己的订阅。' -ForegroundColor Yellow
+            }
             $ports=@(17901,19091)
             $net=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
             if ($net.GetActiveTcpListeners() | Where-Object {$_.Port -in $ports}) {throw '端口被占用，未停止任何进程。'}

@@ -95,6 +95,18 @@ async function main(){
   const fresh=!fs.existsSync(file)
   check(!(fresh && mode==='exit'),'请先导入节点')
   const c=readYaml(fs.readFileSync(fresh?template:file,'utf8'))
+  if(mode==='bootstrap'){
+    check(fresh,'已有配置，不需要初始化')
+    c.secret=require('node:crypto').randomBytes(32).toString('hex')
+    c.proxies=[]
+    for(const group of c['proxy-groups']){
+      if(!Array.isArray(group.proxies)||group.proxies.length===0) group.proxies=['DIRECT']
+      else if(!group.proxies.includes('DIRECT')) group.proxies.push('DIRECT')
+    }
+    save(c)
+    console.log('已创建面板初始化配置。导入订阅后才会启用节点分流。')
+    return
+  }
   if(fresh){c.secret=require('node:crypto').randomBytes(32).toString('hex');c.proxies=[]}
   if(mode==='exit')setExit(c,JSON.parse(input))
   else {
