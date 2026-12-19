@@ -1,6 +1,7 @@
 //! AI routing is live only for applications connected to the Dock entry.
 mod config;
 pub(crate) mod geosite;
+mod migration;
 pub(crate) mod mrs;
 mod policy;
 pub(super) mod relay;
@@ -44,6 +45,9 @@ pub struct Page {
     unresolved: [usize; AI_PRESETS.len()],
     assisted: [usize; AI_PRESETS.len()],
     session: Option<system::Session>,
+    review: Option<migration::Review>,
+    pending: Option<migration::Pending>,
+    guard: Option<migration::Guard>,
     system_note: Option<String>,
     confirming: Option<system::State>,
     trial: Option<relay::Trial>,
@@ -96,20 +100,23 @@ impl Page {
             // Keep AI requests on the relay during a VPN outage, until the original
             // entry recovers or Windows switches to another proxy.
             let valid = self.relay.as_ref().is_some_and(Relay::running)
+                && self.guard.as_ref().is_none_or(migration::Guard::running)
                 && session.current().unwrap_or(true);
             if !valid {
                 self.system_note = Some(match self.disconnect() {
                     Ok(()) => "代理、规则或系统设置变化，已停止系统接入。".into(),
                     Err(e) => format!("无法恢复系统代理：{e}"),
                 });
-            } else if vpn.as_ref().is_some_and(|v| !session.matches(&v.local)) {
+            } else if vpn.as_ref().is_some_and(|v| {
+                !session.matches(&v.local) || self.guard.as_ref().is_some_and(|g| !g.matches(v))
+            }) {
                 vpn = None;
             }
         }
         if self.vpn != vpn {
-            fn owner(v: &Vpn) -> Option<(u32, &crate::discovery::ControllerInfo)> {
+            fn owner(v: &Vpn) -> Option<(u32, u32, &crate::discovery::ControllerInfo)> {
                 let hop = v.first().ok()?;
-                Some((hop.pid, hop.controller.as_ref()?))
+                Some((v.local.pid, hop.pid, hop.controller.as_ref()?))
             }
             if self.vpn.as_ref().and_then(owner) != vpn.as_ref().and_then(owner) {
                 self.verification.store(false, Ordering::Release);
@@ -181,6 +188,10 @@ impl Page {
     }
 
     fn sync_relay(&mut self) {
+        self.review = None;
+        if self.pending.is_some() {
+            self.cancel_migration("线路或授权变化");
+        }
         // A trial belongs to one immutable rule and profile snapshot.
         if self.trial.take().is_some() {
             self.system_note
@@ -196,12 +207,12 @@ impl Page {
         } else if let Some(relay) = self.relay.as_ref().filter(|r| r.running()) {
             relay.update(
                 self.saved.clone(),
-                self.vpn.clone(),
+                self.forward_vpn(),
                 self.verification.clone(),
             );
         } else {
             let routes = self.saved.clone();
-            let vpn = self.vpn.clone();
+            let vpn = self.forward_vpn();
             let consent = self.verification.clone();
             match self
                 .runtime()
@@ -251,6 +262,8 @@ impl Page {
             self.verification = Arc::default();
             Arc::make_mut(&mut self.saved).enhanced = false;
             self.sync_relay();
+        } else if self.guard.is_some() {
+            self.sync_relay();
         }
     }
 
@@ -272,7 +285,7 @@ impl Page {
         let Some(report) = data.discovery.as_ref() else {
             return;
         };
-        if self.session.is_some() || self.trial.is_some() {
+        if self.session.is_some() || self.trial.is_some() || self.pending.is_some() {
             return;
         }
         let mut changed = false;
@@ -637,7 +650,7 @@ impl Page {
         ui.add_space(4.0);
         design::card_frame(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            if let Some(result) = self.status(ui) {
+            if let Some(result) = self.status(ui, data) {
                 message = Some(result);
             }
         });
@@ -827,10 +840,21 @@ impl Page {
     }
 
     pub fn disconnect(&mut self) -> Result<()> {
+        self.pending = None;
+        self.review = None;
         if let Some(session) = &self.session {
             session.restore()?;
         }
         self.session = None;
+        if self.guard.take().is_some() {
+            if let Some(relay) = &self.relay {
+                relay.update(
+                    self.saved.clone(),
+                    self.vpn.clone(),
+                    self.verification.clone(),
+                );
+            }
+        }
         self.confirming = None;
         Ok(())
     }
@@ -934,8 +958,22 @@ impl Page {
         None
     }
 
-    fn status(&mut self, ui: &mut Ui) -> Option<Result<String>> {
+    fn status(&mut self, ui: &mut Ui, data: &AppData) -> Option<Result<String>> {
         let mut message = None;
+        if self.pending.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if self.session.is_some() {
+                    "已临时接入 · 复核 ChatGPT 双跳，失败自动撤回"
+                } else {
+                    "预检 ChatGPT 双跳 · 尚未改动系统设置"
+                });
+                if ui.button("取消接入").clicked() {
+                    self.cancel_migration("已取消");
+                }
+            });
+            return None;
+        }
         let running = self.relay.as_ref().is_some_and(Relay::running);
         let needs_consent = !self.verification.load(Ordering::Acquire)
             && self
@@ -983,7 +1021,7 @@ impl Page {
                         {
                             message = Some(self.connect_system());
                         }
-                    } else if ui
+                    } else if self.review.is_none() && ui
                         .add_enabled(ready, Button::new("系统接入"))
                         .on_disabled_hover_text("请检查本机 VPN 入口、分流规则与核验授权。普通 VPN 需要 IPv4 本机入口。")
                         .on_hover_text("让支持 Windows 自动代理脚本的应用自动使用 AI 分流")
@@ -999,6 +1037,10 @@ impl Page {
                             }
                         }
                     }
+                }
+                if self.session.is_none() && self.confirming.is_none()
+                    && ui.button("迁移检查").on_hover_text("查看 7891 依赖，可选核验后接入").clicked() {
+                    self.review = Some(migration::Review::inspect());
                 }
                 if running {
                     if ui
@@ -1032,12 +1074,15 @@ impl Page {
             .vpn
             .as_ref()
             .and_then(|v| v.uplink.as_ref().ok()?.as_ref());
-        if let Some(front) = linked.filter(|_| running) {
+        if let Some(front) =
+            linked.filter(|_| running && self.review.is_none() && self.guard.is_none())
+        {
             let port = front.address.port();
             if let Some(result) = self.trial_controls(ui, port) {
                 message = Some(result);
             }
         }
+        self.migration_window(ui, data);
         let plain = self
             .vpn
             .as_ref()
@@ -1058,7 +1103,11 @@ impl Page {
             ui.colored_label(ui.visuals().error_fg_color, note);
         } else if let Some(Err(reason)) = self.vpn.as_ref().map(|v| &v.uplink) {
             ui.colored_label(ui.visuals().error_fg_color, *reason);
-        } else if needs_consent {
+        } else if needs_consent
+            || (self.guard.is_some()
+                && self.vpn.is_some()
+                && !self.verification.load(Ordering::Acquire))
+        {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 "请在上方勾选「允许读连接表核验双跳」。核验前不会发送二级代理认证。",
@@ -1068,6 +1117,8 @@ impl Page {
                 "系统接入中 · 仅限支持 PAC 的应用 · 已指定本机 VPN，内部选路未核验"
             } else if self.vpn.is_none() {
                 "系统入口保留中 · VPN 已离线或进程变化，暂停新连接。更换 VPN 后请关闭接入并重新确认。"
+            } else if let Some(guard) = &self.guard {
+                guard.status()
             } else {
                 "系统接入中 · 仅限支持 PAC 的应用 · 无法确认双跳时暂停该连接"
             });

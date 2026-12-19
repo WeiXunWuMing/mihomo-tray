@@ -100,20 +100,13 @@ fn process_details(pid: u32) -> (Option<String>, Option<String>) {
 }
 
 #[cfg(windows)]
-fn read_table(address_family: u32) -> anyhow::Result<Vec<u8>> {
+fn read_table(address_family: u32, class: i32) -> anyhow::Result<Vec<u8>> {
     use std::ffi::c_void;
     use windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedTcpTable;
 
     let mut size = 0u32;
     let result = unsafe {
-        GetExtendedTcpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0,
-            address_family,
-            TCP_TABLE_OWNER_PID_LISTENER,
-            0,
-        )
+        GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, address_family, class, 0)
     };
     if result != ERROR_INSUFFICIENT_BUFFER {
         anyhow::bail!("GetExtendedTcpTable 第一次调用失败：{result}");
@@ -129,7 +122,7 @@ fn read_table(address_family: u32) -> anyhow::Result<Vec<u8>> {
             &mut size,
             0,
             address_family,
-            TCP_TABLE_OWNER_PID_LISTENER,
+            class,
             0,
         )
     };
@@ -145,20 +138,66 @@ fn network_port(value: u32) -> u16 {
 }
 
 #[cfg(windows)]
-fn ipv4_listeners(buffer: &[u8], count: usize) -> impl Iterator<Item = Tcp4Row> + '_ {
+fn ipv4_rows(buffer: &[u8], count: usize) -> impl Iterator<Item = Tcp4Row> + '_ {
     buffer[4..]
         .as_chunks::<{ std::mem::size_of::<Tcp4Row>() }>()
         .0
         .iter()
         .take(count)
         .map(|bytes| unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<Tcp4Row>()) })
-        .filter(|row| row.state == MIB_TCP_STATE_LISTEN)
+}
+
+#[cfg(windows)]
+fn ipv4_listeners(buffer: &[u8], count: usize) -> impl Iterator<Item = Tcp4Row> + '_ {
+    ipv4_rows(buffer, count).filter(|row| row.state == MIB_TCP_STATE_LISTEN)
+}
+
+// Only invoked by the migration check. Discard remote addresses and paths here.
+#[cfg(all(windows, feature = "gui"))]
+#[test]
+fn connected_loopback_clients_are_grouped_by_pid() {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let _clients = [0; 2].map(|_| std::net::TcpStream::connect(address).unwrap());
+    let clients = loopback_clients(address.port()).unwrap();
+    assert_eq!(clients.len(), 1);
+    assert!(clients[0].ends_with(&format!("({})", std::process::id())));
+}
+
+#[cfg(all(windows, feature = "gui"))]
+pub(crate) fn loopback_clients(port: u16) -> anyhow::Result<Vec<String>> {
+    const TCP_TABLE_OWNER_PID_CONNECTIONS: i32 = 4;
+    const ESTABLISHED: u32 = 5;
+    let table = read_table(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS)?;
+    anyhow::ensure!(table.len() >= 4, "无法读取 TCP 连接");
+    let count = u32::from_ne_bytes(table[..4].try_into()?) as usize;
+    anyhow::ensure!(
+        count <= (table.len() - 4) / std::mem::size_of::<Tcp4Row>(),
+        "TCP 连接表不完整"
+    );
+    let mut clients = std::collections::BTreeSet::new();
+    for row in ipv4_rows(&table, count) {
+        if row.state == ESTABLISHED
+            && network_port(row.remote_port) == port
+            && Ipv4Addr::from(row.remote_addr.to_ne_bytes()) == Ipv4Addr::LOCALHOST
+            && Ipv4Addr::from(row.local_addr.to_ne_bytes()).is_loopback()
+        {
+            clients.insert(row.pid);
+        }
+    }
+    Ok(clients
+        .into_iter()
+        .map(|pid| {
+            let name = process_details(pid).0.unwrap_or_else(|| "未知进程".into());
+            format!("{name} ({pid})")
+        })
+        .collect())
 }
 
 // Recheck only local listeners, without opening processes or reading active connections.
 #[cfg(all(windows, feature = "gui"))]
 pub(crate) fn owns_loopback(ip: Ipv4Addr, port: u16, pid: u32) -> anyhow::Result<bool> {
-    let buffer = read_table(AF_INET)?;
+    let buffer = read_table(AF_INET, TCP_TABLE_OWNER_PID_LISTENER)?;
     if buffer.len() < 4 {
         return Ok(false);
     }
@@ -181,7 +220,7 @@ fn listeners_for_family(
     address_family: u32,
     process_cache: &mut HashMap<u32, (Option<String>, Option<String>)>,
 ) -> anyhow::Result<Vec<Listener>> {
-    let buffer = read_table(address_family)?;
+    let buffer = read_table(address_family, TCP_TABLE_OWNER_PID_LISTENER)?;
     if buffer.len() < 4 {
         return Ok(Vec::new());
     }

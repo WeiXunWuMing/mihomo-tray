@@ -1,13 +1,11 @@
 //! Temporary, per-user WinINet PAC. Never replace the static proxy or its bypass list.
 use super::relay::{Hop, ENTRY};
 use crate::presets::{AI_PRESETS, DOWNLOADS};
-use crate::settings::{write_atomic, Settings};
+use crate::settings::write_atomic;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::SocketAddr;
-use std::os::windows::process::CommandExt;
-use std::process::{ChildStdin, Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -17,7 +15,7 @@ use tokio::task::JoinHandle;
 use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::Networking::WinInet::*;
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(in crate::gui) struct State {
     flags: u32,
     url: String,
@@ -81,6 +79,7 @@ pub(in crate::gui) fn read() -> Result<State> {
     }
 }
 
+#[cfg(not(test))]
 fn apply(flags: u32, url: &str) -> Result<()> {
     let mut wide = url.encode_utf16().chain([0]).collect::<Vec<_>>();
     let mut options = [
@@ -116,6 +115,35 @@ fn apply(flags: u32, url: &str) -> Result<()> {
 impl State {
     pub(super) fn direct(&self) -> bool {
         self.flags == PROXY_TYPE_DIRECT
+    }
+
+    pub(super) fn check_bypass(
+        &self,
+        rt: &Runtime,
+        vpn: &Hop,
+    ) -> Result<Option<impl std::future::Future<Output = Result<()>> + use<>>> {
+        if self.direct() || self.bypass.trim().is_empty() {
+            return Ok(None);
+        }
+        let (url, task) = host_pac(rt, script(self, vpn.address, vpn.socks5)?)?;
+        struct Server(JoinHandle<()>);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let server = Server(task);
+        Ok(Some(async move {
+            let _server = server;
+            tokio::task::spawn_blocking(move || {
+                evaluate_pac(
+                    &url,
+                    super::relay::CHECK_HOSTS.map(|host| (format!("https://{host}/"), ENTRY)),
+                )
+            })
+            .await
+            .context("PAC 检测中断")?
+        }))
     }
 
     fn active_flags(&self) -> u32 {
@@ -256,6 +284,62 @@ fn host_pac(runtime: &Runtime, body: String) -> Result<(String, JoinHandle<()>)>
     Ok((url, server))
 }
 
+// Only our temporary loopback PAC is fetched. No auto-detection or requests to target sites.
+fn evaluate_pac<'a>(url: &str, cases: impl IntoIterator<Item = (String, &'a str)>) -> Result<()> {
+    use windows_sys::Win32::Networking::WinHttp::*;
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let pac = wide(url);
+    let mut options = WINHTTP_AUTOPROXY_OPTIONS {
+        dwFlags: WINHTTP_AUTOPROXY_CONFIG_URL,
+        lpszAutoConfigUrl: pac.as_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: synchronous calls keep all buffers live. Free both returned strings before checking the result.
+    unsafe {
+        let handle = WinHttpOpen(null(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), 0);
+        ensure!(!handle.is_null(), "无法初始化 Windows 自动代理检测");
+        let result = (|| -> Result<()> {
+            ensure!(
+                WinHttpSetTimeouts(handle, 2000, 2000, 2000, 2000) != 0,
+                "无法设置 PAC 检测超时"
+            );
+            for (target, expected) in cases {
+                let mut info = WINHTTP_PROXY_INFO::default();
+                let ok =
+                    WinHttpGetProxyForUrl(handle, wide(&target).as_ptr(), &mut options, &mut info);
+                let proxy = if info.lpszProxy.is_null() {
+                    String::new()
+                } else {
+                    let mut n = 0;
+                    while *info.lpszProxy.add(n) != 0 {
+                        n += 1;
+                    }
+                    let value =
+                        String::from_utf16_lossy(std::slice::from_raw_parts(info.lpszProxy, n));
+                    GlobalFree(info.lpszProxy.cast());
+                    value
+                };
+                if !info.lpszProxyBypass.is_null() {
+                    GlobalFree(info.lpszProxyBypass.cast());
+                }
+                ensure!(ok != 0, "Windows 无法计算 {target} 的代理");
+                let access = if expected.is_empty() {
+                    WINHTTP_ACCESS_TYPE_NO_PROXY
+                } else {
+                    WINHTTP_ACCESS_TYPE_NAMED_PROXY
+                };
+                ensure!(
+                    info.dwAccessType == access && proxy == expected,
+                    "{target} 的系统选路与预期不符，请检查 Windows 代理绕过清单"
+                );
+            }
+            Ok(())
+        })();
+        WinHttpCloseHandle(handle);
+        result
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Lease {
     url: String,
@@ -281,9 +365,49 @@ impl Lease {
     }
 }
 
+#[cfg(not(test))]
+use self::read as session_state;
+#[cfg(not(test))]
+use std::process::ChildStdin;
+
+#[cfg(not(test))]
 fn record() -> std::path::PathBuf {
-    Settings::data_dir().join("pac-session.json")
+    crate::settings::Settings::data_dir().join("pac-session.json")
 }
+
+// Unit tests cannot write WinINet, run a recovery process or touch the user's lease.
+#[cfg(test)]
+mod simulated {
+    use super::*;
+    pub(super) type ChildStdin = ();
+    thread_local! {
+        static PROXY: std::cell::RefCell<State> = std::cell::RefCell::new(State {
+            flags: PROXY_TYPE_DIRECT, ..State::default()
+        });
+    }
+    pub(super) fn session_state() -> Result<State> {
+        Ok(PROXY.with_borrow(Clone::clone))
+    }
+    pub(super) fn apply(flags: u32, url: &str) -> Result<()> {
+        PROXY.with_borrow_mut(|s| {
+            s.flags = flags;
+            s.url = url.to_owned();
+        });
+        Ok(())
+    }
+    pub(super) fn record() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "dock-test-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ))
+    }
+    pub(super) fn watch(_: &str) -> Result<ChildStdin> {
+        Ok(())
+    }
+}
+#[cfg(test)]
+use simulated::*;
 
 pub fn recover() -> Result<()> {
     recover_owned(None)
@@ -300,7 +424,11 @@ pub fn wait_for_pac_owner() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(test))]
 fn watch(url: &str) -> Result<ChildStdin> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
     let mut child = Command::new(std::env::current_exe()?)
         .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
         .arg("--wait-for-pac-owner")
@@ -333,9 +461,9 @@ fn recover_owned(expected: Option<&str>) -> Result<()> {
             && url.path().ends_with(".pac"),
         "接入恢复记录无效"
     );
-    lease.restore(&read()?, apply)?;
+    lease.restore(&session_state()?, apply)?;
     ensure!(
-        read()?.url != lease.url,
+        session_state()?.url != lease.url,
         "请在 Windows 代理设置中关闭 Dock 自动配置脚本"
     );
     if expected.is_none() {
@@ -387,7 +515,7 @@ impl Session {
     }
 
     pub fn preview(vpn: &Hop) -> Result<State> {
-        let state = read()?;
+        let state = session_state()?;
         script(&state, vpn.address, vpn.socks5)?;
         Ok(state)
     }
@@ -403,7 +531,7 @@ impl Session {
         }
         recover()?;
         ensure!(
-            read()? == original,
+            session_state()? == original,
             "确认期间 Windows 代理已变化，请重新检测"
         );
         let (url, server) = host_pac(runtime, body)?;
@@ -422,7 +550,7 @@ impl Session {
         write_atomic(&record(), &serde_json::to_vec(&session.lease)?)?;
         session.watcher = Some(watch(&session.lease.url)?);
         ensure!(
-            read()? == session.original,
+            session_state()? == session.original,
             "系统代理刚刚发生变化，请重新检测"
         );
         apply(flags, &session.lease.url)?;
@@ -435,14 +563,14 @@ impl Session {
     }
 
     pub fn current(&self) -> Result<bool> {
-        let state = read()?;
+        let state = session_state()?;
         Ok(!self.server.is_finished() && self.original.still_owned(&state, &self.lease.url))
     }
 
     pub fn restore(&self) -> Result<()> {
-        self.lease.restore(&read()?, apply)?;
+        self.lease.restore(&session_state()?, apply)?;
         ensure!(
-            read()?.url != self.lease.url,
+            session_state()?.url != self.lease.url,
             "恢复系统自动配置失败，请重试"
         );
         let _ = std::fs::remove_file(record());
@@ -653,10 +781,29 @@ mod tests {
         }
         evaluate_script("", false);
         evaluate_script("", true);
+        let rt = crate::gui::ai::relay::runtime().unwrap();
+        let state = State {
+            bypass: "localhost;*.openai.com".into(),
+            ..original()
+        };
+        let (url, task) = host_pac(
+            &rt,
+            script(&state, "127.0.0.1:7891".parse().unwrap(), false).unwrap(),
+        )
+        .unwrap();
+        let conflict = evaluate_pac(
+            &url,
+            super::super::relay::CHECK_HOSTS.map(|host| (format!("https://{host}/"), ENTRY)),
+        )
+        .unwrap_err();
+        assert!(
+            conflict.to_string().contains("api.openai.com")
+                && conflict.to_string().contains("绕过")
+        );
+        task.abort();
     }
 
     fn evaluate_script(server: &str, socks5: bool) {
-        use windows_sys::Win32::Networking::WinHttp::*;
         let rt = crate::gui::ai::relay::runtime().unwrap();
         let (state, addr) = if server.is_empty() {
             (
@@ -677,79 +824,38 @@ mod tests {
         };
         let (url, task) =
             host_pac(&rt, script(&state, addr.parse().unwrap(), socks5).unwrap()).unwrap();
-        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
-        let pac = wide(&url);
-        let mut options = WINHTTP_AUTOPROXY_OPTIONS {
-            // Keep the normal Windows cache enabled to catch same-host port mix-ups.
-            dwFlags: WINHTTP_AUTOPROXY_CONFIG_URL,
-            lpszAutoConfigUrl: pac.as_ptr(),
-            ..Default::default()
-        };
-        // SAFETY: all strings stay live. WinHTTP evaluates the PAC only and never opens the target.
-        unsafe {
-            let handle = WinHttpOpen(null(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), 0);
-            assert!(!handle.is_null());
-            let cases = [
-                ("https://api.openai.com/", ENTRY),
-                ("https://chatgpt.com:443/", ENTRY),
-                ("https://files.oaiusercontent.com/", ENTRY),
-                ("https://cdn.downloads.chatgpt.com/", server),
-                ("https://notopenai.com/", server),
-                ("https://chatgpt.com.example.org/", server),
-                ("http://chatgpt.com/", server),
-                ("https://openai.com:8443/", ENTRY),
-                ("https://openai.com/", ENTRY),
-                ("https://api.openai.com:8443/", ENTRY),
-                ("https://example.org/", server),
-                ("https://10.1.2.3/", ""),
-                ("https://[::1]/", ""),
-                ("https://intranet/", ""),
-            ];
-            let services = AI_PRESETS
-                .iter()
-                .flat_map(|s| s.domains)
-                .map(|host| (format!("https://{host}/"), ENTRY));
-            let downloads = DOWNLOADS
-                .iter()
-                .map(|host| (format!("https://{host}/"), server));
-            for (target, expected) in cases
+        let cases = [
+            ("https://api.openai.com/", ENTRY),
+            ("https://chatgpt.com:443/", ENTRY),
+            ("https://files.oaiusercontent.com/", ENTRY),
+            ("https://cdn.downloads.chatgpt.com/", server),
+            ("https://notopenai.com/", server),
+            ("https://chatgpt.com.example.org/", server),
+            ("http://chatgpt.com/", server),
+            ("https://openai.com:8443/", ENTRY),
+            ("https://openai.com/", ENTRY),
+            ("https://api.openai.com:8443/", ENTRY),
+            ("https://example.org/", server),
+            ("https://10.1.2.3/", ""),
+            ("https://[::1]/", ""),
+            ("https://intranet/", ""),
+        ];
+        let services = AI_PRESETS
+            .iter()
+            .flat_map(|s| s.domains)
+            .map(|host| (format!("https://{host}/"), ENTRY));
+        let downloads = DOWNLOADS
+            .iter()
+            .map(|host| (format!("https://{host}/"), server));
+        evaluate_pac(
+            &url,
+            cases
                 .into_iter()
                 .map(|(url, route)| (url.to_owned(), route))
                 .chain(services)
-                .chain(downloads)
-            {
-                let mut info = WINHTTP_PROXY_INFO::default();
-                let ok =
-                    WinHttpGetProxyForUrl(handle, wide(&target).as_ptr(), &mut options, &mut info);
-                assert_ne!(ok, 0, "{target} {}", std::io::Error::last_os_error());
-                assert_eq!(
-                    info.dwAccessType,
-                    if expected.is_empty() {
-                        WINHTTP_ACCESS_TYPE_NO_PROXY
-                    } else {
-                        WINHTTP_ACCESS_TYPE_NAMED_PROXY
-                    },
-                    "{target}"
-                );
-                let proxy = if info.lpszProxy.is_null() {
-                    String::new()
-                } else {
-                    let mut n = 0;
-                    while *info.lpszProxy.add(n) != 0 {
-                        n += 1;
-                    }
-                    let value =
-                        String::from_utf16_lossy(std::slice::from_raw_parts(info.lpszProxy, n));
-                    GlobalFree(info.lpszProxy.cast());
-                    value
-                };
-                if !info.lpszProxyBypass.is_null() {
-                    GlobalFree(info.lpszProxyBypass.cast());
-                }
-                assert_eq!(proxy, expected, "{target}");
-            }
-            WinHttpCloseHandle(handle);
-        }
+                .chain(downloads),
+        )
+        .unwrap();
         task.abort();
     }
 }

@@ -24,7 +24,7 @@ required-features = ["gui"]
 
 [features]
 default = []
-gui = ["dep:eframe", "dep:tray-icon", "dep:raw-window-handle", "dep:rfd", "dep:tokio", "dep:base64", "dep:httparse", "dep:ipnet", "dep:ruzstd", "dep:time", "windows-sys/Win32_Security_Cryptography", "windows-sys/Win32_Networking_WinInet"]
+gui = ["dep:eframe", "dep:tray-icon", "dep:raw-window-handle", "dep:rfd", "dep:tokio", "dep:base64", "dep:httparse", "dep:ipnet", "dep:ruzstd", "dep:time", "windows-sys/Win32_Security_Cryptography", "windows-sys/Win32_Networking_WinInet", "windows-sys/Win32_Networking_WinHttp"]
 
 [dependencies]
 anyhow = "1.0"
@@ -58,9 +58,6 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_Graphics_Gdi",
 ] }
-
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp"] }
 
 [patch.crates-io]
 # tray-icon 0.28.0 omits NIF_GUID from NIM_MODIFY tooltip updates. Keep this

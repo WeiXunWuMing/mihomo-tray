@@ -1785,6 +1785,7 @@ impl eframe::App for DockApp {
             }
         }
         self.process_updates(ctx);
+        self.ai.poll_migration(ctx);
         self.process_actions(ctx);
         if self.should_quit {
             // An action handled this pass requested quit. Publish before the next

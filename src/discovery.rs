@@ -471,6 +471,11 @@ fn candidate_evidence(
         .into_iter()
         .filter(|(endpoint, _)| {
             !is_controller_endpoint(endpoint, controller_endpoints, fallback_controller_ports)
+                && !listeners.iter().any(|l| {
+                    l.pid == std::process::id()
+                        && l.port == endpoint.port
+                        && listen_address_matches(&l.address, endpoint)
+                })
         })
         .collect()
 }
@@ -834,6 +839,28 @@ mod tests {
     fn configured_controller_rejects_non_local_addresses() {
         assert!(configured_controller(Some(&config("192.168.1.10:9090"))).is_err());
         assert!(configured_controller(Some(&config("example.com:9090"))).is_err());
+    }
+
+    #[test]
+    fn dock_compatibility_listener_is_never_a_vpn_candidate() {
+        let listener = Listener {
+            address: "127.0.0.1".into(),
+            port: 7891,
+            pid: std::process::id(),
+            process: None,
+            executable: None,
+            proxy_process: false,
+        };
+        let candidates = candidate_evidence(
+            None,
+            &Default::default(),
+            &[listener],
+            &[(Endpoint::local(7891), ProxyProtocol::Http)],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        assert!(!candidates.contains_key(&Endpoint::local(7891)));
+        assert!(candidates.contains_key(&Endpoint::local(7890)));
     }
 
     #[test]
