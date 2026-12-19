@@ -1,7 +1,7 @@
 //! Loopback HTTPS CONNECT relay. Only the local VPN listener is dialled directly.
 use super::config::{Profile, Routes};
 use super::policy::Policy;
-use crate::discovery::DiscoveryReport;
+use crate::discovery::{ControllerInfo, DiscoveryReport};
 use crate::endpoint::{listen_address_matches, Endpoint, ProxyProtocol};
 use crate::overlay::OverlayTarget as Target;
 use crate::presets::{find_service, is_download, normalized_domain};
@@ -26,6 +26,219 @@ type Tunnel = BufReader<TcpStream>;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Vpn {
+    pub local: Hop,
+    pub uplink: Result<Option<Hop>, &'static str>,
+}
+
+pub(in crate::gui) struct Link<'a> {
+    pub controller: &'a ControllerInfo,
+    address: SocketAddr,
+    pid: u32,
+    name: &'a str,
+    selector: &'a str,
+    socks5: bool,
+}
+
+// Follow only an explicit dialer-proxy. A second listening core alone proves nothing.
+pub(in crate::gui) fn local_dialer(
+    report: &DiscoveryReport,
+) -> Result<Option<Link<'_>>, &'static str> {
+    let cfg = &report.config_routing;
+    let mut found = None;
+    for selector in cfg
+        .proxies
+        .iter()
+        .filter(|p| !p.disabled)
+        .filter_map(|p| p.dialer_proxy.as_deref())
+    {
+        for node in &cfg.proxies {
+            let Some(endpoint) = node.endpoint.as_ref().filter(|e| e.is_local()) else {
+                continue;
+            };
+            if node.name != selector
+                && !cfg
+                    .groups
+                    .iter()
+                    .any(|g| g.name == selector && g.members.contains(&node.name))
+            {
+                continue;
+            }
+            let err = "本机前置代理不明确或已离线，已暂停双跳";
+            let address = endpoint
+                .socket_addr()
+                .filter(|a| a.ip().is_loopback())
+                .ok_or(err)?;
+            let socks5 = match node.kind.to_ascii_lowercase().as_str() {
+                "http" => false,
+                "socks5" => true,
+                _ => return Err(err),
+            };
+            let primary = report.selected_listener().ok_or(err)?;
+            let pid = report
+                .listeners
+                .iter()
+                .find(|l| {
+                    l.proxy_process
+                        && l.port == endpoint.port
+                        && listen_address_matches(&l.address, endpoint)
+                })
+                .ok_or(err)?
+                .pid;
+            if pid == primary.pid
+                || pid == std::process::id()
+                || node.disabled
+                || node.dialer_proxy.is_some()
+                || report.configured_controller.is_none()
+                || report.configured_controller.as_ref()
+                    != report.primary_controller().map(|c| &c.endpoint)
+            {
+                return Err(err);
+            }
+            let mut controllers = report.controllers.iter().filter(|c| {
+                c.endpoint.is_local()
+                    && c.endpoint.port != endpoint.port
+                    && ControllerProcessLink {
+                        listeners: &report.listeners,
+                        controller_endpoint: &c.endpoint,
+                    }
+                    .selected_proxy_shares_controller_process(endpoint)
+            });
+            let controller = controllers.next().ok_or(err)?;
+            if controllers.next().is_some()
+                || found
+                    .as_ref()
+                    .is_some_and(|l: &Link| l.name != node.name || l.selector != selector)
+            {
+                return Err(err);
+            }
+            found = Some(Link {
+                controller,
+                address,
+                pid,
+                name: &node.name,
+                selector,
+                socks5,
+            });
+        }
+    }
+    Ok(found)
+}
+
+impl Vpn {
+    pub fn discover(
+        report: &DiscoveryReport,
+        runtime: Option<&RuntimeRoutingSnapshot>,
+        upstream: Option<&RuntimeRoutingSnapshot>,
+    ) -> Option<Self> {
+        let local = Hop::discover(report, runtime)?;
+        let uplink = local_dialer(report).and_then(|link| {
+            let Some(link) = link else { return Ok(None) };
+            let err = "无法确认 VPN 前置节点或规则，已暂停双跳";
+            let primary = runtime.filter(|_| local.controller.is_some()).ok_or(err)?;
+            let active = primary.definitions.iter().any(|d| {
+                !d.disabled
+                    && d.name == link.name
+                    && !d.is_group
+                    && d.kind
+                        .eq_ignore_ascii_case(if link.socks5 { "socks5" } else { "http" })
+            });
+            let selected = link.selector == link.name
+                || primary.definitions.iter().any(|d| {
+                    !d.disabled
+                        && d.name == link.selector
+                        && d.kind.eq_ignore_ascii_case("selector")
+                        && d.selected.as_deref() == Some(link.name)
+                        && d.members.iter().any(|n| n == link.name)
+                });
+            let rt = upstream
+                .filter(|t| t.controller.as_ref() == Some(&link.controller.endpoint))
+                .ok_or(err)?;
+            let port = link.address.port();
+            let protocol_matches = match rt.inbounds.get(&port).copied() {
+                Some("DEFAULT-MIXED") => true,
+                Some("DEFAULT-HTTP") => !link.socks5,
+                Some("DEFAULT-SOCKS") => link.socks5,
+                _ => false,
+            };
+            if !active || !selected || !protocol_matches || !rt.proxies_available {
+                return Err(err);
+            }
+            let rules = Policy::compile(report, rt, port);
+            if !rules.known()
+                || (rt.mode.eq_ignore_ascii_case("global")
+                    && rules.lookup("", 443) != Some(RuleDisposition::Proxy))
+            {
+                return Err(err);
+            }
+            Ok(Some(Hop {
+                address: link.address,
+                verify_always: true,
+                pid: link.pid,
+                socks5: link.socks5,
+                controller: Some(link.controller.clone()),
+                rules,
+                exits: exits(rt),
+            }))
+        });
+        Some(Self { local, uplink })
+    }
+
+    pub fn first(&self) -> Result<&Hop> {
+        Ok(self
+            .uplink
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!(*e))?
+            .as_ref()
+            .unwrap_or(&self.local))
+    }
+
+    pub fn policy(&self, host: &str) -> Option<RuleDisposition> {
+        self.decision(host).ok()?.1
+    }
+
+    fn decision(&self, host: &str) -> Result<(&Hop, Option<RuleDisposition>)> {
+        let primary = self.local.rules.lookup(host, 443);
+        if primary == Some(RuleDisposition::Proxy) && !matches!(self.uplink, Ok(None)) {
+            let hop = self.first()?;
+            return Ok((hop, hop.rules.lookup(host, 443)));
+        }
+        Ok((&self.local, primary))
+    }
+
+    fn route(&self, host: &str, target: Target) -> Result<(&Hop, Target)> {
+        if target == Target::LocalDefault {
+            return Ok((&self.local, target));
+        }
+        let (hop, action) = self.decision(host)?;
+        if hop.controller.is_some() || !matches!(self.uplink, Ok(None)) {
+            ensure!(!hop.exits.is_empty(), "没有可用的 VPN 节点");
+            match action {
+                Some(RuleDisposition::Reject) => bail!("VPN 规则拒绝此连接"),
+                Some(RuleDisposition::Direct) => return Ok((hop, Target::LocalDefault)),
+                Some(RuleDisposition::Proxy) => (),
+                None => bail!("无法确定目标的分流规则，已阻止双跳降级。可手动选择本机代理"),
+            }
+        }
+        Ok((hop, target))
+    }
+
+    pub async fn test(&self, profile: &Profile, consent: &Arc<AtomicBool>) -> Result<Duration> {
+        self.first()?.test(profile, consent).await
+    }
+}
+
+fn exits(rt: &RuntimeRoutingSnapshot) -> Arc<[String]> {
+    rt.definitions
+        .iter()
+        .filter(|d| !d.disabled && !d.is_group && super::policy::is_proxy(&d.kind))
+        .map(|d| d.name.clone())
+        .collect()
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Hop {
+    verify_always: bool,
+    pub pid: u32,
     pub address: SocketAddr,
     pub socks5: bool,
     pub(in crate::gui) controller: Option<crate::discovery::ControllerInfo>,
@@ -33,8 +246,16 @@ pub struct Vpn {
     pub rules: Policy,
 }
 
-impl Vpn {
-    pub fn discover(
+impl Hop {
+    pub fn needs_consent(&self, profile: &Profile) -> bool {
+        self.controller.is_some()
+            && (self.verify_always
+                || profile
+                    .endpoint()
+                    .is_ok_and(|e| self.rules.lookup(&e.host, e.port).is_none()))
+    }
+
+    fn discover(
         report: &DiscoveryReport,
         runtime: Option<&RuntimeRoutingSnapshot>,
     ) -> Option<Self> {
@@ -102,20 +323,13 @@ impl Vpn {
         }
         Some(Self {
             address,
+            pid: listener.pid,
+            verify_always: false,
             socks5,
             controller: report.primary_controller().filter(|_| linked).cloned(),
-            exits: runtime
-                .into_iter()
-                .flat_map(|r| &r.definitions)
-                .filter(|d| !d.disabled && !d.is_group && super::policy::is_proxy(&d.kind))
-                .map(|d| d.name.clone())
-                .collect(),
+            exits: runtime.map(exits).unwrap_or_default(),
             rules,
         })
-    }
-
-    fn policy(&self, host: &str) -> Option<RuleDisposition> {
-        self.rules.lookup(host, 443)
     }
 
     async fn verify_route(
@@ -164,7 +378,7 @@ impl Vpn {
         profile: Option<&Profile>,
         destination: &str,
         consent: &Arc<AtomicBool>,
-    ) -> Result<(Tunnel, Duration)> {
+    ) -> Result<(Tunnel, Duration, bool)> {
         let start = Instant::now();
         let target = Endpoint::new(destination, 443);
         let upstream = profile.map(Profile::endpoint).transpose()?;
@@ -178,11 +392,13 @@ impl Vpn {
             ),
             "本机规则对二级代理指定了直连或拒绝，已停止连接"
         );
-        let verify = upstream.is_some() && self.controller.is_some() && route.is_none();
+        let verify = upstream.is_some()
+            && self.controller.is_some()
+            && (self.verify_always || route.is_none() || consent.load(Ordering::Acquire));
         if verify {
             ensure!(
                 consent.load(Ordering::Acquire),
-                "二级代理选路不明。请允许核验二跳，或在 Mihomo 中为代理地址指定代理节点"
+                "请勾选「允许读连接表核验双跳」，确认 VPN 节点后才能连接二级代理"
             );
         }
         let mut stream = BufReader::new(
@@ -208,11 +424,11 @@ impl Vpn {
                 .await
                 .context("二级代理连接失败")?;
         }
-        Ok((stream, start.elapsed()))
+        Ok((stream, start.elapsed(), verify))
     }
 
     pub async fn test(&self, profile: &Profile, consent: &Arc<AtomicBool>) -> Result<Duration> {
-        let (_, elapsed) = timeout(
+        let (_, elapsed, _) = timeout(
             LIMIT,
             self.connect(Some(profile), "api.openai.com", consent),
         )
@@ -381,7 +597,8 @@ pub struct Hit {
     pub service: &'static str,
     pub target: Target,
     pub download: bool,
-    pub unresolved: bool,
+    pub verified: bool,
+    pub port: Option<u16>,
     pub when: Instant,
     pub elapsed: Result<Duration, String>,
 }
@@ -398,34 +615,33 @@ impl Plan {
     async fn open(&self, host: &str) -> Result<Tunnel> {
         let vpn = self.vpn.as_ref().context("等待本机代理")?;
         let service = find_service(host);
-        let policy = service.and_then(|_| vpn.policy(host));
-        let target = match policy {
-            Some(RuleDisposition::Direct | RuleDisposition::Reject) => Target::LocalDefault,
-            None if vpn.controller.is_some() => Target::LocalDefault,
-            _ => self.routes.route(service.map(|s| s.id), host),
-        };
-        let profile = match target {
-            Target::LocalDefault => None,
-            _ => Some(self.routes.profiles.get(&target).context("线路未保存")?),
-        };
-        let opened = if policy == Some(RuleDisposition::Reject) {
-            Err(anyhow::anyhow!("本机规则拒绝此连接"))
-        } else {
-            timeout(LIMIT, vpn.connect(profile, host, &self.consent))
+        let requested = self.routes.route(service.map(|s| s.id), host);
+        let route = vpn.route(host, requested);
+        let (port, target) = route
+            .as_ref()
+            .map_or((None, requested), |(hop, t)| (Some(hop.address.port()), *t));
+        let opened = async {
+            let (hop, _) = route?;
+            let profile = match target {
+                Target::LocalDefault => None,
+                _ => Some(self.routes.profiles.get(&target).context("线路未保存")?),
+            };
+            timeout(LIMIT, hop.connect(profile, host, &self.consent))
                 .await
-                .context("隧道超时")
-                .and_then(|r| r)
-        };
+                .context("隧道超时")?
+        }
+        .await;
         if let Some(service) = service {
             self.latest.send_replace(Some(Hit {
                 service: service.label,
                 target,
                 download: is_download(host),
-                unresolved: vpn.controller.is_some() && policy.is_none() && !is_download(host),
+                verified: opened.as_ref().is_ok_and(|(_, _, verified)| *verified),
+                port,
                 when: Instant::now(),
                 elapsed: opened
                     .as_ref()
-                    .map(|(_, elapsed)| *elapsed)
+                    .map(|(_, elapsed, _)| *elapsed)
                     .map_err(|e| format!("{e:#}")),
             }));
         }
@@ -500,8 +716,7 @@ impl Relay {
         !self.task.is_finished()
     }
 
-    pub fn update(&self, routes: Arc<Routes>, vpn: Option<Vpn>) {
-        let consent = self.plan.borrow().consent.clone();
+    pub fn update(&self, routes: Arc<Routes>, vpn: Option<Vpn>, consent: Arc<AtomicBool>) {
         self.plan.send_replace(Plan {
             consent,
             routes,
@@ -533,16 +748,20 @@ pub fn runtime() -> Result<Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::ControllerInfo;
     use crate::listeners::Listener;
 
     fn vpn(address: SocketAddr, socks5: bool) -> Vpn {
         Vpn {
-            address,
-            socks5,
-            controller: None,
-            exits: Arc::new([]),
-            rules: Policy::default(),
+            local: Hop {
+                verify_always: false,
+                address,
+                pid: 123,
+                socks5,
+                controller: None,
+                exits: Arc::new([]),
+                rules: Policy::default(),
+            },
+            uplink: Ok(None),
         }
     }
 
@@ -597,16 +816,16 @@ mod tests {
             ),
             ..Default::default()
         };
-        let discovered = Vpn::discover(&report, Some(&inventory)).unwrap();
-        assert!(discovered.controller.is_some());
+        let discovered = Vpn::discover(&report, Some(&inventory), None).unwrap();
+        assert!(discovered.local.controller.is_some());
         let mut page = super::super::Page::default();
-        page.discover(Some(&report), Some(&inventory));
+        page.discover(Some(&report), Some(&inventory), None);
         page.verification.store(true, Ordering::Release);
         let mut offline = report.clone();
         offline.controllers.clear();
         offline.system_proxy.enabled = true;
         offline.system_proxy.endpoint = offline.selected_proxy.clone();
-        page.discover(Some(&offline), None);
+        page.discover(Some(&offline), None, None);
         assert!(page.vpn.is_none());
         assert!(!page.verification.load(Ordering::Acquire));
         assert_eq!(
@@ -626,20 +845,236 @@ mod tests {
             Some(RuleDisposition::Proxy)
         );
         inventory.mode = "direct".into();
-        assert!(Vpn::discover(&report, Some(&inventory)).is_none());
+        assert!(Vpn::discover(&report, Some(&inventory), None).is_none());
         inventory.mode = "rule".into();
         report.selected_protocol = None;
-        assert!(Vpn::discover(&report, Some(&inventory)).is_none());
+        assert!(Vpn::discover(&report, Some(&inventory), None).is_none());
         report.selected_protocol = Some(ProxyProtocol::Socks5);
         report.controllers.clear();
-        assert!(Vpn::discover(&report, Some(&inventory)).is_none());
+        assert!(Vpn::discover(&report, Some(&inventory), None).is_none());
         report.system_proxy.enabled = true;
         report.system_proxy.endpoint = report.selected_proxy.clone();
-        let system_only = Vpn::discover(&report, Some(&inventory)).unwrap();
-        assert!(system_only.socks5);
-        assert!(system_only.controller.is_none());
+        let system_only = Vpn::discover(&report, Some(&inventory), None).unwrap();
+        assert!(system_only.local.socks5);
+        assert!(system_only.local.controller.is_none());
         report.listeners.push(Listener { pid: 234, ..proxy });
-        assert!(Vpn::discover(&report, Some(&inventory)).is_none());
+        assert!(Vpn::discover(&report, Some(&inventory), None).is_none());
+    }
+
+    fn linked_fixture(
+        base: u16,
+        front: u16,
+        api: u16,
+    ) -> (
+        DiscoveryReport,
+        RuntimeRoutingSnapshot,
+        RuntimeRoutingSnapshot,
+    ) {
+        use crate::routing::{config_snapshot, definitions_from_proxies, RoutingRulesSnapshot};
+        use serde_json::json;
+        let cfg = serde_yaml::from_str(&format!(
+            r#"
+proxies:
+  - {{name: saved, type: socks5, server: exit.example, port: 1111, dialer-proxy: first}}
+  - {{name: local, type: http, server: 127.0.0.1, port: {front}}}
+proxy-groups:
+  - {{name: first, type: select, proxies: [local, DIRECT]}}
+"#
+        ))
+        .unwrap();
+        let report = DiscoveryReport {
+            listeners: [(base, 123), (9090, 123), (front, 456), (api, 456)]
+                .into_iter()
+                .map(|(port, pid)| Listener {
+                    address: "127.0.0.1".into(),
+                    port,
+                    pid,
+                    process: None,
+                    executable: None,
+                    proxy_process: true,
+                })
+                .collect(),
+            controllers: [9090, api]
+                .into_iter()
+                .map(|port| ControllerInfo {
+                    endpoint: Endpoint::local(port),
+                    secret: None,
+                    version: None,
+                })
+                .collect(),
+            configured_controller: Some(Endpoint::local(9090)),
+            selected_proxy: Some(Endpoint::local(base)),
+            selected_protocol: Some(ProxyProtocol::Http),
+            config_routing: config_snapshot(&cfg),
+            ..Default::default()
+        };
+        let primary = RuntimeRoutingSnapshot {
+            mode: "rule".into(),
+            controller: report.configured_controller.clone(),
+            definitions: definitions_from_proxies(&json!({"proxies":{
+                "saved":{"type":"Socks5"}, "local":{"type":"Http"},
+                "first":{"type":"Selector","now":"local","all":["local","DIRECT"]}
+            }})),
+            rules: RoutingRulesSnapshot::from_api(&json!({"rules":[
+                {"type":"Domain","payload":"direct.openai.com","proxy":"DIRECT"},
+                {"type":"Domain","payload":"blocked.openai.com","proxy":"REJECT"},
+                {"type":"Match","proxy":"saved"}
+            ]})),
+            ..Default::default()
+        };
+        let upstream = RuntimeRoutingSnapshot {
+            mode: "rule".into(),
+            controller: Some(Endpoint::local(api)),
+            proxies_available: true,
+            inbounds: [(front, "DEFAULT-MIXED")].into(),
+            definitions: definitions_from_proxies(
+                &json!({"proxies":{"vpn-node":{"type":"AnyTLS"}}}),
+            ),
+            rules: RoutingRulesSnapshot::from_api(&json!({"rules":[
+                {"type":"Domain","payload":"deny.openai.com","proxy":"REJECT"},
+                {"type":"Domain","payload":"original.openai.com","proxy":"DIRECT"},
+                {"type":"DomainSuffix","payload":"chatgpt.com","proxy":"vpn-node"},
+                {"type":"DomainSuffix","payload":"gemini.google.com","proxy":"vpn-node"},
+                {"type":"Domain","payload":"isp.example","proxy":"vpn-node"},
+                {"type":"RuleSet","payload":"opaque","proxy":"DIRECT"}
+            ]})),
+            ..Default::default()
+        };
+        (report, primary, upstream)
+    }
+
+    #[test]
+    fn only_the_declared_active_vpn_can_carry_the_second_hop() {
+        let (mut report, mut primary, mut front) = linked_fixture(7891, 7890, 9092);
+        let check = |report: &DiscoveryReport,
+                     primary: &RuntimeRoutingSnapshot,
+                     front: Option<&RuntimeRoutingSnapshot>| {
+            let vpn = Vpn::discover(report, Some(primary), front).unwrap();
+            assert!(vpn.route("chatgpt.com", Target::Isp).is_err());
+            assert_eq!(
+                vpn.route("chatgpt.com", Target::LocalDefault)
+                    .unwrap()
+                    .0
+                    .address
+                    .port(),
+                7891
+            );
+        };
+        let vpn = Vpn::discover(&report, Some(&primary), Some(&front)).unwrap();
+        for (domain, port, target) in [
+            ("direct.openai.com", 7891, Target::LocalDefault),
+            ("original.openai.com", 7890, Target::LocalDefault),
+            ("chatgpt.com", 7890, Target::Isp),
+        ] {
+            let (hop, chosen) = vpn.route(domain, Target::Isp).unwrap();
+            assert_eq!((hop.address.port(), chosen), (port, target));
+        }
+        for domain in [
+            "blocked.openai.com",
+            "deny.openai.com",
+            "unknown.openai.com",
+        ] {
+            assert!(vpn.route(domain, Target::Residential).is_err());
+        }
+        let mut page = super::super::Page::default();
+        page.discover(Some(&report), Some(&primary), Some(&front));
+        let previous = page.verification.clone();
+        previous.store(true, Ordering::Release);
+        page.discover(Some(&report), Some(&primary), None);
+        assert!(!previous.load(Ordering::Acquire));
+        page.discover(Some(&report), Some(&primary), Some(&front));
+        assert!(!page.verification.load(Ordering::Acquire));
+        assert!(!Arc::ptr_eq(&previous, &page.verification));
+        check(&report, &primary, None);
+        front.mode = "direct".into();
+        check(&report, &primary, Some(&front));
+        front.mode = "rule".into();
+        front.inbounds.insert(7890, "DEFAULT-SOCKS");
+        check(&report, &primary, Some(&front));
+        front.inbounds.insert(7890, "DEFAULT-MIXED");
+        report.listeners[3].pid = 999;
+        check(&report, &primary, Some(&front));
+        report.listeners[3].pid = 456;
+        primary
+            .definitions
+            .iter_mut()
+            .find(|d| d.name == "first")
+            .unwrap()
+            .selected = Some("DIRECT".into());
+        check(&report, &primary, Some(&front));
+        report.config_routing.proxies[0].dialer_proxy = None;
+        assert!(local_dialer(&report).unwrap().is_none());
+    }
+
+    #[test]
+    fn linked_vpn_verifies_each_socket_before_auth_and_keeps_downloads_on_base() {
+        let check = async {
+            let base = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ctl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = first.local_addr().unwrap().port();
+            let (report, primary, front) = linked_fixture(
+                base.local_addr().unwrap().port(),
+                port,
+                ctl.local_addr().unwrap().port(),
+            );
+            let vpn = Vpn::discover(&report, Some(&primary), Some(&front)).unwrap();
+            let mut routes = Routes::default();
+            routes.put(Target::Isp, profile(false)).unwrap();
+            routes.put(Target::Residential, profile(true)).unwrap();
+            routes.select("google-gemini", Target::Residential).unwrap();
+            routes.select("anthropic", Target::LocalDefault).unwrap();
+            let plan = Plan {
+                vpn: Some(vpn),
+                routes: Arc::new(routes),
+                consent: Arc::default(),
+                latest: watch::channel(None).0,
+            };
+            assert!(plan.open("chatgpt.com").await.is_err());
+            plan.consent.store(true, Ordering::Release);
+            let server = tokio::spawn(async move {
+                for (host, socks) in [("chatgpt.com", false), ("gemini.google.com", true)] {
+                    let (peer, source) = first.accept().await.unwrap();
+                    let mut peer = BufReader::new(peer);
+                    accept_hop(&mut peer, false, false, "isp.example", 12345).await;
+                    let mut api = BufReader::new(ctl.accept().await.unwrap().0);
+                    assert!(header(&mut api)
+                        .await
+                        .unwrap()
+                        .starts_with(b"GET /connections "));
+                    let body=serde_json::json!({"connections":[{"metadata":{
+                            "network":"tcp","sourceIP":"127.0.0.1","sourcePort":source.port().to_string(),
+                            "destinationPort":"12345","inboundPort":port.to_string(),"host":"isp.example"
+                        },"chains":["vpn-node","PROXY"]}]}).to_string();
+                    api.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                    accept_hop(&mut peer, socks, true, host, 443).await;
+                }
+                for host in ["desktop-release.openai.com", "claude.ai", "www.google.com"] {
+                    let mut peer = BufReader::new(base.accept().await.unwrap().0);
+                    accept_hop(&mut peer, false, false, host, 443).await;
+                }
+            });
+            for (domain, expected) in [
+                ("chatgpt.com", Target::Isp),
+                ("gemini.google.com", Target::Residential),
+            ] {
+                plan.open(domain).await.unwrap();
+                let hit = plan.latest.borrow();
+                let hit = hit.as_ref().unwrap();
+                assert_eq!(
+                    (hit.port, hit.target, hit.verified),
+                    (Some(port), expected, true)
+                );
+            }
+            for domain in ["desktop-release.openai.com", "claude.ai", "www.google.com"] {
+                plan.open(domain).await.unwrap();
+            }
+            server.await.unwrap();
+            assert!(plan.open("chatgpt.com").await.is_err());
+        };
+        runtime()
+            .unwrap()
+            .block_on(async { timeout(Duration::from_secs(6), check).await.unwrap() });
     }
 
     #[test]
@@ -689,7 +1124,7 @@ mod tests {
         runtime().unwrap().block_on(async {
             let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut vpn = vpn(local.local_addr().unwrap(), false);
+            let mut vpn = vpn(local.local_addr().unwrap(), false).local;
             let port = vpn.address.port();
             vpn.controller = Some(ControllerInfo {
                 endpoint: Endpoint::local(api.local_addr().unwrap().port()),
@@ -703,7 +1138,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains("允许核验"));
+                .contains("允许读连接表"));
             allowed.store(true, Ordering::Release);
             let server = tokio::spawn(async move {
                 let (stream, peer) = local.accept().await.unwrap();

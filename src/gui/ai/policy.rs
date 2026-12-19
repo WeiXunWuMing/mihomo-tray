@@ -184,6 +184,7 @@ impl Policy {
     pub fn lookup(&self, host: &str, port: u16) -> Option<Action> {
         let ip = host.parse::<IpAddr>().ok();
         let host = host.to_ascii_lowercase();
+        let mut possible = None;
         for (condition, action) in self.0.iter() {
             let matched = match condition {
                 Condition::Domain(d) => ip.is_none() && host == *d,
@@ -196,13 +197,22 @@ impl Policy {
                 Condition::Cidr(net, no_resolve) => match ip {
                     Some(ip) => net.contains(&ip),
                     None if *no_resolve => false,
-                    None => return None,
+                    // Without DNS this rule might match. A later definite match
+                    // is conclusive only if every possible outcome agrees.
+                    None => {
+                        let candidate = (*action)?;
+                        if possible.is_some_and(|p| p != candidate) {
+                            return None;
+                        }
+                        possible = Some(candidate);
+                        continue;
+                    }
                 },
                 Condition::Always => true,
                 Condition::Unknown => return None,
             };
             if matched {
-                return *action;
+                return action.filter(|a| possible.is_none_or(|p| p == *a));
             }
         }
         None
@@ -263,10 +273,27 @@ mod tests {
             None
         );
         report.config_routing.no_resolve.clear();
-        assert_eq!(
-            Policy::compile(&report, &runtime, 7891).lookup("chatgpt.com", 443),
-            None
-        );
+        let without_hint = Policy::compile(&report, &runtime, 7891);
+        assert_eq!(without_hint.lookup("chatgpt.com", 443), Some(Action::Proxy));
+        assert_eq!(without_hint.lookup("other.example", 443), None);
+    }
+
+    #[test]
+    fn unresolved_ip_ranges_must_all_agree_with_the_first_definite_match() {
+        for target in ["AI", "DIRECT", "Stop", "Loop"] {
+            let rt = runtime(json!([
+                {"type":"IPCIDR","payload":"192.0.2.0/24","proxy":target},
+                {"type":"IPCIDR","payload":"198.51.100.0/24","proxy":"AI"},
+                {"type":"DomainSuffix","payload":"google.com","proxy":"AI"},
+                {"type":"RuleSet","payload":"other","proxy":"DIRECT"}
+            ]));
+            let rules = Policy::compile(&Default::default(), &rt, 7891);
+            assert_eq!(
+                rules.lookup("aistudio.google.com", 443),
+                (target == "AI").then_some(Action::Proxy)
+            );
+            assert_eq!(rules.lookup("other.example", 443), None);
+        }
     }
 
     #[test]

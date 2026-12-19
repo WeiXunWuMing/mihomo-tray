@@ -90,6 +90,8 @@ pub struct ApiSnapshot {
     pub downloaded_total: Option<u64>,
     pub memory_bytes: Option<u64>,
     pub routing: Option<crate::routing::RuntimeRoutingSnapshot>,
+    #[serde(skip)]
+    pub uplink: Option<crate::routing::RuntimeRoutingSnapshot>,
     pub error: Option<String>,
     pub warning: Option<String>,
 }
@@ -107,6 +109,7 @@ impl ApiSnapshot {
             downloaded_total: None,
             memory_bytes: None,
             routing: None,
+            uplink: None,
             error: None,
             warning: None,
         }
@@ -395,6 +398,7 @@ fn run(
 ) {
     let mut settings = settings.validated();
     let mut client: Option<MihomoClient> = None;
+    let mut uplink = None;
     let mut traffic = crate::traffic::TrafficTracker::default();
     let mut discovery_needed = true;
     let mut discovery_requests = DiscoveryRequests::default();
@@ -580,6 +584,7 @@ fn run(
                         update.traffic = Some(TrafficRates::default());
                         update.traffic_points = Some(traffic.points().collect());
                     }
+                    uplink = uplink_client(&report);
                     super::ai::geosite::load(&mut report);
                     update.discovery = Some(report);
                 }
@@ -611,7 +616,10 @@ fn run(
                 collect_connections,
                 Some(connection_consent.as_ref()),
             ) {
-                Ok(snapshot) => {
+                Ok(mut snapshot) => {
+                    if let Some(second) = &uplink {
+                        snapshot.uplink = poll_uplink(second, &stopped, deadline);
+                    }
                     if stopped.load(Ordering::Acquire) {
                         break;
                     }
@@ -765,6 +773,79 @@ fn poll_endpoint<T>(
     }
 }
 
+fn uplink_client(report: &DiscoveryReport) -> Option<MihomoClient> {
+    let link = super::ai::relay::local_dialer(report).ok()??;
+    Some(
+        MihomoClient::new(
+            link.controller.endpoint.clone(),
+            link.controller.secret.clone(),
+        )
+        .with_timeout(Duration::from_millis(400)),
+    )
+}
+
+// Only a second, explicitly linked core needs another snapshot. No traffic or connections.
+fn poll_uplink(
+    client: &MihomoClient,
+    stopped: &AtomicBool,
+    deadline: Instant,
+) -> Option<crate::routing::RuntimeRoutingSnapshot> {
+    let ready = || !stopped.load(Ordering::Acquire) && Instant::now() < deadline;
+    let configs = ready().then(|| client.configs().ok())??;
+    let proxies = ready().then(|| client.proxies().ok())??;
+    let rules = ready().then(|| client.rules().ok())??;
+    Some(runtime_snapshot(
+        client,
+        Some(&configs),
+        Some(&proxies),
+        Some(&rules),
+    ))
+}
+
+fn runtime_snapshot(
+    client: &MihomoClient,
+    configs: Option<&Value>,
+    proxies: Option<&Value>,
+    rules: Option<&Value>,
+) -> crate::routing::RuntimeRoutingSnapshot {
+    let mut runtime_routing = crate::routing::RuntimeRoutingSnapshot {
+        controller: Some(client.controller().clone()),
+        ..Default::default()
+    };
+    if let Some(configs) = configs {
+        for (key, name) in [
+            ("mixed-port", "DEFAULT-MIXED"),
+            ("port", "DEFAULT-HTTP"),
+            ("socks-port", "DEFAULT-SOCKS"),
+        ] {
+            if let Some(port) = configs[key]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0)
+            {
+                runtime_routing.inbounds.insert(port, name);
+            }
+        }
+        runtime_routing.mode = configs
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("未知")
+            .to_owned();
+    }
+    if let Some(proxies) = proxies {
+        runtime_routing.definitions = crate::routing::definitions_from_proxies(proxies);
+        runtime_routing.proxies_available = proxies
+            .get("proxies")
+            .is_some_and(serde_json::Value::is_object);
+    }
+    if let Some(rules) = rules {
+        runtime_routing.rules = crate::routing::RoutingRulesSnapshot::from_api(rules);
+    } else {
+        runtime_routing.rules.error = Some("控制器规则（/rules）不可用".to_owned());
+    }
+    runtime_routing
+}
+
 /// Poll each endpoint independently. Any valid response establishes partial
 /// controller success, so a successful `/version` alone keeps `error` unset;
 /// other endpoint failures become warnings. Only all attempted requests failing
@@ -854,47 +935,12 @@ fn poll_api(
     if let Some(version) = version {
         snapshot.version = version.version.unwrap_or_else(|| "未知".to_owned());
     }
-    let mut runtime_routing = crate::routing::RuntimeRoutingSnapshot {
-        controller: Some(client.controller().clone()),
-        ..Default::default()
-    };
+    let mut runtime_routing =
+        runtime_snapshot(client, configs.as_ref(), proxies.as_ref(), rules.as_ref());
     if let Some(configs) = configs {
-        for (key, name) in [
-            ("mixed-port", "DEFAULT-MIXED"),
-            ("port", "DEFAULT-HTTP"),
-            ("socks-port", "DEFAULT-SOCKS"),
-        ] {
-            if let Some(port) = configs[key]
-                .as_u64()
-                .and_then(|p| u16::try_from(p).ok())
-                .filter(|p| *p > 0)
-            {
-                runtime_routing.inbounds.insert(port, name);
-            }
-        }
-        snapshot.mode = configs
-            .get("mode")
-            .and_then(Value::as_str)
-            .unwrap_or("未知")
-            .to_owned();
-        snapshot.tun_enabled = configs
-            .get("tun")
-            .and_then(|tun| tun.get("enable"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        snapshot.mode = runtime_routing.mode.clone();
+        snapshot.tun_enabled = configs["tun"]["enable"].as_bool().unwrap_or(false);
     }
-    if let Some(proxies) = proxies.as_ref() {
-        runtime_routing.definitions = crate::routing::definitions_from_proxies(proxies);
-        runtime_routing.proxies_available = proxies
-            .get("proxies")
-            .is_some_and(serde_json::Value::is_object);
-    }
-    if let Some(rules) = rules.as_ref() {
-        runtime_routing.rules = crate::routing::RoutingRulesSnapshot::from_api(rules);
-    } else {
-        runtime_routing.rules.error = Some("控制器规则（/rules）不可用".to_owned());
-    }
-    runtime_routing.mode = snapshot.mode.clone();
 
     if let Some(proxies) = proxies {
         snapshot.groups = discovery::extract_groups(&proxies);
@@ -1002,9 +1048,23 @@ fn inspect_local_policy() {
         None,
     )
     .unwrap();
-    let vpn = Vpn::discover(&report, snapshot.routing.as_ref()).unwrap();
-    assert!(vpn.controller.is_some());
-    system::script(&system::read().unwrap(), vpn.address).unwrap();
+    let upstream = uplink_client(&report).and_then(|c| {
+        poll_uplink(
+            &c,
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_secs(3),
+        )
+    });
+    let vpn = Vpn::discover(&report, snapshot.routing.as_ref(), upstream.as_ref()).unwrap();
+    assert!(vpn.local.controller.is_some());
+    system::script(&system::read().unwrap(), vpn.local.address).unwrap();
+    let front = vpn.first().unwrap();
+    println!(
+        "System {} / VPN {} / linked {}",
+        vpn.local.address.port(),
+        front.address.port(),
+        vpn.uplink.as_ref().unwrap().is_some()
+    );
     println!(
         "PAC eligible. Local categories: {}",
         report.config_routing.sites.len()
@@ -1019,7 +1079,11 @@ fn inspect_local_policy() {
         "grok.com",
         "www.baidu.com",
     ] {
-        println!("{host} {:?}", vpn.rules.lookup(host, 443));
+        println!(
+            "{host} {:?} {:?}",
+            vpn.local.rules.lookup(host, 443),
+            vpn.policy(host)
+        );
     }
 }
 

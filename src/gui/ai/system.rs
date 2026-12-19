@@ -1,5 +1,5 @@
 //! Temporary, per-user WinINet PAC. Never replace the static proxy or its bypass list.
-use super::relay::{Vpn, ENTRY};
+use super::relay::{Hop, ENTRY};
 use crate::presets::{AI_PRESETS, DOWNLOADS};
 use crate::settings::{write_atomic, Settings};
 use anyhow::{bail, ensure, Context, Result};
@@ -319,7 +319,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(runtime: &Runtime, vpn: &Vpn) -> Result<Self> {
+    pub fn start(runtime: &Runtime, vpn: &Hop) -> Result<Self> {
         ensure!(
             vpn.controller.is_some() && vpn.rules.known() && !vpn.socks5,
             "系统接入需要可识别规则的本机 Mihomo HTTP 代理"
@@ -347,17 +347,17 @@ impl Session {
             "系统代理刚刚发生变化，请重新检测"
         );
         apply(flags, &session.lease.url)?;
-        ensure!(session.current(vpn)?, "系统代理接入没有生效");
+        ensure!(session.current()?, "系统代理接入没有生效");
         Ok(session)
     }
 
-    pub fn current(&self, vpn: &Vpn) -> Result<bool> {
+    pub fn matches(&self, vpn: &Hop) -> bool {
+        self.address == vpn.address && !vpn.socks5 && vpn.controller.is_some()
+    }
+
+    pub fn current(&self) -> Result<bool> {
         let state = read()?;
         Ok(!self.server.is_finished()
-            && vpn.address == self.address
-            && !vpn.socks5
-            && vpn.controller.is_some()
-            && vpn.rules.known()
             && state.url == self.lease.url
             && state.flags
                 & (PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_AUTO_DETECT)

@@ -704,6 +704,7 @@ impl DockApp {
         self.ai.discover(
             self.data.discovery.as_ref(),
             self.data.api.as_ref().and_then(|api| api.routing.as_ref()),
+            self.data.api.as_ref().and_then(|api| api.uplink.as_ref()),
         );
     }
 
