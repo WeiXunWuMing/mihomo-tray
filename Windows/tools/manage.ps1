@@ -1,4 +1,4 @@
-﻿param([ValidateSet('Menu','Run','Panel','Import','Egress')][string]$Action='Menu')
+﻿param([ValidateSet('Menu','Run','Panel','Import','Egress','Stats')][string]$Action='Menu')
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
@@ -39,8 +39,8 @@ try {
     if ($Action -eq 'Menu') {
         Write-Host 'Mihomo    /    独立版 · 本机专用' -ForegroundColor Cyan
         if (!$config) {Write-Host '首次使用请先选 3 导入自己的节点，然后选 4 添加 ISP 或住宅。' -ForegroundColor Yellow}
-        Write-Host '1  启动独立内核    2  打开 Zashboard    3  导入或更新节点    4  ISP 或住宅代理'
-        $choice=@{'1'='Run';'2'='Panel';'3'='Import';'4'='Egress'}[(Read-Host '输入编号，直接回车退出')]
+        Write-Host '1  启动独立内核    2  打开 Zashboard    3  导入或更新节点    4  ISP 或住宅代理    5  流量统计'
+        $choice=@{'1'='Run';'2'='Panel';'3'='Import';'4'='Egress';'5'='Stats'}[(Read-Host '输入编号，直接回车退出')]
         if (!$choice) {return}
         $Action=$choice
     }
@@ -111,6 +111,12 @@ try {
                 $p.password=Read-MaskedValue '密码'
             } else {Write-Host '移除后，失效的选择会回到组内首项。移除最后一条落地后 AI 改走 VPN 单跳。' -ForegroundColor Yellow}
             if((Read-Host '输入 YES 保存到本机配置') -ceq 'YES'){Invoke-LabImport 'exit' ($p | ConvertTo-Json -Compress)}
+        }
+        'Stats' {
+            if(!$config){throw '请先选 3 导入自己的订阅。'}
+            Write-Host '只读取本机控制器连接表，不修改规则或配置。按 Ctrl+C 可提前结束，默认采样 5 分钟。' -ForegroundColor Cyan
+            & "$PSScriptRoot\node.exe" "$PSScriptRoot\stats.cjs"
+            if ($LASTEXITCODE) {throw '流量统计未完成。'}
         }
     }
 } catch {

@@ -1,0 +1,209 @@
+'use strict'
+
+const fs = require('node:fs')
+const path = require('node:path')
+const net = require('node:net')
+const { setTimeout: wait } = require('node:timers/promises')
+
+const root = path.dirname(__dirname)
+const privateFile = path.join(root, 'private', 'config.yaml')
+const defaultOutput = path.join(root, 'reports', 'traffic-stats.json')
+const maxConnections = 10000
+
+function normalizeHost(value) {
+  if (typeof value !== 'string') return null
+  const host = value.trim().toLowerCase().replace(/\.$/, '')
+  if (!host || host.length > 253 || net.isIP(host) || /[\x00-\x20/\\?#@]/.test(host)) return null
+  if (!/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(host) || host.includes('..')) return null
+  return host
+}
+
+function numberValue(value) {
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 ? Math.floor(number) : 0
+}
+
+function connectionKey(connection, host) {
+  if (connection && connection.id !== undefined && connection.id !== null) return String(connection.id)
+  const metadata = connection?.metadata || {}
+  return [host, metadata.destinationPort, metadata.sourcePort, connection?.start].join('|')
+}
+
+function ruleLabel(connection) {
+  const rule = typeof connection?.rule === 'string' ? connection.rule.trim() : ''
+  const payload = typeof connection?.rulePayload === 'string' ? connection.rulePayload.trim() : ''
+  if (rule && payload) return `${rule}:${payload}`
+  return rule || payload || 'UNMATCHED'
+}
+
+function isUnmatched(connection) {
+  const rule = typeof connection?.rule === 'string' ? connection.rule.trim().toUpperCase() : ''
+  return !rule || rule === 'MATCH' || rule === 'UNMATCHED' || rule === 'UNKNOWN'
+}
+
+class TrafficLedger {
+  constructor() {
+    this.startedAt = new Date().toISOString()
+    this.updatedAt = this.startedAt
+    this.samples = 0
+    this.previous = new Map()
+    this.counted = new Set()
+    this.domains = new Map()
+  }
+
+  sample(payload) {
+    const connections = Array.isArray(payload?.connections) ? payload.connections : []
+    if (connections.length > maxConnections) throw new Error('连接数量超过安全上限')
+    this.samples++
+    this.updatedAt = new Date().toISOString()
+    for (const connection of connections) {
+      const metadata = connection?.metadata || {}
+      const host = normalizeHost(metadata.host)
+      if (!host) continue
+      const key = connectionKey(connection, host)
+      const download = numberValue(connection.download ?? connection.downloadTotal)
+      const upload = numberValue(connection.upload ?? connection.uploadTotal)
+      const previous = this.previous.get(key)
+      const record = this.domains.get(host) || {
+        host, download: 0, upload: 0, connections: 0, unmatchedConnections: 0,
+        rules: new Map(), firstSeen: this.updatedAt, lastSeen: this.updatedAt
+      }
+      if (!previous) {
+        this.previous.set(key, { download, upload })
+      } else {
+        record.download += Math.max(0, download - previous.download)
+        record.upload += Math.max(0, upload - previous.upload)
+        previous.download = download
+        previous.upload = upload
+      }
+      record.lastSeen = this.updatedAt
+      const label = ruleLabel(connection)
+      record.rules.set(label, (record.rules.get(label) || 0) + 1)
+      if (!this.counted.has(key)) {
+        record.connections++
+        if (isUnmatched(connection)) record.unmatchedConnections++
+        this.counted.add(key)
+      }
+      this.domains.set(host, record)
+    }
+  }
+
+  report() {
+    const domains = [...this.domains.values()].map(record => ({
+      host: record.host,
+      download: record.download,
+      upload: record.upload,
+      total: record.download + record.upload,
+      connections: record.connections,
+      unmatchedConnections: record.unmatchedConnections,
+      rules: [...record.rules.entries()].sort((a, b) => b[1] - a[1]).map(([rule, count]) => ({ rule, count })),
+      firstSeen: record.firstSeen,
+      lastSeen: record.lastSeen
+    })).sort((a, b) => b.total - a.total || b.connections - a.connections || a.host.localeCompare(b.host))
+    return {
+      version: 1,
+      startedAt: this.startedAt,
+      updatedAt: this.updatedAt,
+      samples: this.samples,
+      domains,
+      unmatched: domains.filter(domain => domain.unmatchedConnections > 0)
+    }
+  }
+}
+
+function parseArgs(argv) {
+  const result = { interval: 5, duration: 300, once: false }
+  for (let i = 0; i < argv.length; i++) {
+    const value = argv[i]
+    if (value === '--once') result.once = true
+    else if (value === '--controller') result.controller = argv[++i]
+    else if (value === '--output') result.output = argv[++i]
+    else if (value === '--interval') result.interval = Number(argv[++i])
+    else if (value === '--duration') result.duration = Number(argv[++i])
+    else if (value === '--help') result.help = true
+    else throw new Error(`未知参数：${value}`)
+  }
+  if (!Number.isFinite(result.interval) || result.interval < 1 || result.interval > 3600) throw new Error('采样间隔需在 1 到 3600 秒之间')
+  if (!Number.isFinite(result.duration) || result.duration < 0) throw new Error('持续时间不能小于 0')
+  return result
+}
+
+function controllerUrl(value) {
+  const url = new URL(value || process.env.MIHOMO_CONTROLLER || 'http://127.0.0.1:19091')
+  if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '::1'].includes(url.hostname)) {
+    throw new Error('统计工具只允许访问本机 HTTP 控制器')
+  }
+  url.pathname = ''
+  url.search = ''
+  url.hash = ''
+  return url.toString().replace(/\/$/, '')
+}
+
+function readSecret() {
+  const secret = process.env.MIHOMO_SECRET
+  if (secret) return secret
+  if (!fs.existsSync(privateFile)) return ''
+  const text = fs.readFileSync(privateFile, 'utf8')
+  return /^secret:\s*([^\s#]+)\s*$/mi.exec(text)?.[1] || ''
+}
+
+async function readConnections(base, secret) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 3000)
+  try {
+    const response = await fetch(`${base}/connections`, {
+      headers: { Authorization: `Bearer ${secret}` },
+      signal: controller.signal
+    })
+    if (!response.ok) throw new Error(`控制器返回 HTTP ${response.status}`)
+    return response.json()
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function saveReport(file, report) {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const temp = `${file}.${process.pid}.tmp`
+  fs.writeFileSync(temp, `${JSON.stringify(report, null, 2)}\n`, { flag: 'w' })
+  fs.renameSync(temp, file)
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2))
+  if (args.help) {
+    console.log('用法：node stats.cjs [--once] [--interval 秒] [--duration 秒] [--output 文件]')
+    return
+  }
+  const secret = readSecret()
+  if (!secret || /[\r\n]/.test(secret)) throw new Error('未找到控制器密钥。请先导入配置，或在当前 PowerShell 会话设置 MIHOMO_SECRET')
+  const base = controllerUrl(args.controller)
+  const output = args.output ? path.resolve(args.output) : defaultOutput
+  const ledger = new TrafficLedger()
+  const end = args.once ? Date.now() : (args.duration === 0 ? Infinity : Date.now() + args.duration * 1000)
+  let failures = 0
+  console.log(`只读统计已启动：${base}/connections`)
+  while (Date.now() <= end) {
+    try {
+      ledger.sample(await readConnections(base, secret))
+      failures = 0
+      saveReport(output, ledger.report())
+      process.stdout.write(`\r采样 ${ledger.samples} 次，域名 ${ledger.domains.size} 个，未命中 ${ledger.report().unmatched.length} 个`)
+    } catch (error) {
+      failures++
+      if (failures >= 3 && ledger.samples === 0) throw error
+      console.error(`\n本次采样失败：${error.message}`)
+    }
+    if (args.once || Date.now() >= end) break
+    await wait(args.interval * 1000)
+  }
+  saveReport(output, ledger.report())
+  console.log(`\n报告已写入：${output}`)
+}
+
+if (require.main === module) main().catch(error => {
+  console.error(`统计未完成：${error.message}`)
+  process.exitCode = 1
+})
+
+module.exports = { TrafficLedger, normalizeHost, isUnmatched, ruleLabel, parseArgs }

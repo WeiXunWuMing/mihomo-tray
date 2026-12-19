@@ -26,6 +26,11 @@ Windows 模板先处理下载域名，再处理下载规则集，然后处理 AI
 
 当前仓库不保存 `private/config.yaml`、`cache.db`、订阅令牌、代理密码、Mihomo 二进制或 Node.js 运行时。完整 Windows 包在本机交付目录中生成，使用前请核对包内文件和哈希。
 
+## 流量统计
+
+在 Windows 管理菜单选择“5 流量统计”，或在包目录运行 `tools\node.exe tools\stats.cjs`。工具只读取本机 Mihomo 控制器的 `/connections`，按域名累计采样期间的上传、下载字节数，并把规则为空、MATCH、UNKNOWN 的连接列入“未命中”清单，报告写入 `reports/traffic-stats.json`。
+
+它不会自动修改规则、配置、系统代理、TUN、DNS 或路由。短连接可能在采样间隔外消失，IP 字面量连接不会列入域名统计。
 ## Clash Verge Rev
 
 `Clash-Verge-Rev.js` 是在原订阅扩展脚本中增加 AI 二跳和下载例外的通用脚本。它保留原订阅规则，并创建 `WMSXWD · 客户端` 组和各 AI 服务组。不要同时运行 Windows 独立包和扩展脚本。
@@ -33,3 +38,4 @@ Windows 模板先处理下载域名，再处理下载规则集，然后处理 AI
 ## 本地验证
 
 在完整 Windows 包中运行 `tools/node.exe tools/check.cjs`。测试只使用回环模拟代理和隔离端口，不修改系统代理、TUN、DNS 或路由。
+
