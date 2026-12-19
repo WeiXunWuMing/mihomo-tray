@@ -1,0 +1,255 @@
+'use strict'
+
+// Local control bridge for the optional Zashboard quick-settings panel.
+// It only binds to loopback and never exposes these endpoints to the LAN.
+const fs = require('node:fs')
+const path = require('node:path')
+const http = require('node:http')
+const crypto = require('node:crypto')
+const { spawn, spawnSync } = require('node:child_process')
+
+const root = path.dirname(__dirname)
+const privateDir = path.join(root, 'private')
+const configFile = path.join(privateDir, 'config.yaml')
+const tokenFile = path.join(privateDir, 'control.token')
+const settingsFile = path.join(privateDir, 'control-settings.json')
+const reportFile = path.join(root, 'reports', 'traffic-stats.json')
+const importScript = path.join(__dirname, 'import.cjs')
+const statsScript = path.join(__dirname, 'stats.cjs')
+const mihomo = path.join(root, 'mihomo.exe')
+const node = process.execPath
+const port = Number(process.env.MIHOMO_HELPER_PORT || 19092)
+const maxBody = 4 * 1024 * 1024
+let engine = null
+let stats = null
+
+function ensurePrivate() {
+  fs.mkdirSync(privateDir, { recursive: true })
+  if (!fs.existsSync(tokenFile)) fs.writeFileSync(tokenFile, crypto.randomBytes(32).toString('hex'), { flag: 'wx' })
+}
+
+function token() {
+  ensurePrivate()
+  return fs.readFileSync(tokenFile, 'utf8').trim()
+}
+
+function loadSettings() {
+  try { return JSON.parse(fs.readFileSync(settingsFile, 'utf8')) } catch { return {} }
+}
+
+function saveSettings(settings) {
+  const temp = `${settingsFile}.${process.pid}.tmp`
+  fs.writeFileSync(temp, `${JSON.stringify(settings, null, 2)}\n`)
+  fs.renameSync(temp, settingsFile)
+}
+
+function readSecret() {
+  if (!fs.existsSync(configFile)) return ''
+  return /^secret:\s*([^\s#]+)\s*$/mi.exec(fs.readFileSync(configFile, 'utf8'))?.[1] || ''
+}
+
+async function controllerAlive() {
+  const secret = readSecret()
+  if (!secret) return false
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 900)
+  try {
+    const response = await fetch('http://127.0.0.1:19091/version', {
+      headers: { Authorization: `Bearer ${secret}` }, signal: controller.signal
+    })
+    return response.ok
+  } catch { return false } finally { clearTimeout(timer) }
+}
+
+function sendJson(response, status, data) {
+  const body = JSON.stringify(data)
+  response.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Access-Control-Allow-Origin': 'http://127.0.0.1:19091',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Mihomo-Control-Token'
+  })
+  response.end(body)
+}
+
+function readBody(request) {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks = []
+    request.on('data', chunk => {
+      size += chunk.length
+      if (size > maxBody) { request.destroy(); reject(new Error('请求内容超过 4 MiB')) } else chunks.push(chunk)
+    })
+    request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    request.on('error', reject)
+  })
+}
+
+function run(command, args, input = '', timeout = 30000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd: root, windowsHide: true })
+    const out = [], err = []
+    const timer = setTimeout(() => { child.kill(); reject(new Error('操作超时')) }, timeout)
+    child.stdout.on('data', value => out.push(value))
+    child.stderr.on('data', value => err.push(value))
+    child.on('error', error => { clearTimeout(timer); reject(error) })
+    child.on('close', code => {
+      clearTimeout(timer)
+      resolve({ code: code ?? 1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') })
+    })
+    if (input) child.stdin.end(input); else child.stdin.end()
+  })
+}
+
+async function requireStopped() {
+  if (await controllerAlive()) throw new Error('请先关闭代理服务，再修改订阅或配置')
+}
+
+async function writeConfig(content) {
+  if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > maxBody) throw new Error('配置内容超过 4 MiB')
+  await requireStopped()
+  const result = await run(mihomo, ['-t', '-d', root, '-f', '-'], content, 20000)
+  if (result.code !== 0) throw new Error(`内核校验失败：${(result.stderr || result.stdout).trim().slice(-500)}`)
+  const temp = path.join(privateDir, `config-${crypto.randomUUID()}.tmp`)
+  fs.writeFileSync(temp, content, { flag: 'wx' })
+  fs.renameSync(temp, configFile)
+}
+
+async function runImport(mode, kind, data) {
+  await requireStopped()
+  if (!['file', 'https'].includes(mode) || !['normal', 'wms'].includes(kind)) throw new Error('导入参数无效')
+  const result = await run(node, [importScript, mode, kind], data, 30000)
+  if (result.code !== 0) throw new Error((result.stderr || result.stdout || '导入失败').trim().slice(-800))
+  return result.stdout.trim()
+}
+
+async function saveEgress(value) {
+  await requireStopped()
+  if (!value || !['ISP', '住宅'].includes(value.name)) throw new Error('代理服务商名称无效')
+  const result = await run(node, [importScript, 'exit'], JSON.stringify(value), 20000)
+  if (result.code !== 0) throw new Error((result.stderr || result.stdout || '代理保存失败').trim().slice(-800))
+  return result.stdout.trim()
+}
+
+function reg(args) {
+  const result = spawnSync('reg.exe', args, { windowsHide: true, encoding: 'utf8' })
+  if (result.status !== 0) throw new Error((result.stderr || '注册表操作失败').trim())
+  return result.stdout || ''
+}
+
+const internetKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
+function readReg(name) {
+  const result = spawnSync('reg.exe', ['query', internetKey, '/v', name], { windowsHide: true, encoding: 'utf8' })
+  if (result.status !== 0) return null
+  const line = result.stdout.split(/\r?\n/).find(value => value.includes(` ${name} `))
+  if (!line) return null
+  const match = line.trim().match(new RegExp(`^${name}\\s+REG_\\w+\\s+(.*)$`, 'i'))
+  return match?.[1]?.trim() || null
+}
+
+function setSystemProxy(enabled, settings) {
+  if (enabled) {
+    if (!settings.proxyBackup) settings.proxyBackup = {
+      ProxyEnable: readReg('ProxyEnable'), ProxyServer: readReg('ProxyServer'), ProxyOverride: readReg('ProxyOverride')
+    }
+    reg(['add', internetKey, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f'])
+    reg(['add', internetKey, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', '127.0.0.1:17901', '/f'])
+    reg(['add', internetKey, '/v', 'ProxyOverride', '/t', 'REG_SZ', '/d', '<local>', '/f'])
+    settings.systemProxyEnabled = true
+  } else {
+    const backup = settings.proxyBackup
+    if (backup?.ProxyEnable !== null && backup?.ProxyEnable !== undefined) reg(['add', internetKey, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', backup.ProxyEnable, '/f'])
+    else reg(['add', internetKey, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '0', '/f'])
+    if (backup?.ProxyServer) reg(['add', internetKey, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', backup.ProxyServer, '/f'])
+    else { try { reg(['delete', internetKey, '/v', 'ProxyServer', '/f']) } catch {} }
+    if (backup?.ProxyOverride) reg(['add', internetKey, '/v', 'ProxyOverride', '/t', 'REG_SZ', '/d', backup.ProxyOverride, '/f'])
+    else { try { reg(['delete', internetKey, '/v', 'ProxyOverride', '/f']) } catch {} }
+    settings.systemProxyEnabled = false
+    delete settings.proxyBackup
+  }
+}
+
+function setAutostart(enabled, settings) {
+  const command = `cmd.exe /d /c start "" "${path.join(root, 'Start.cmd')}"`
+  if (enabled) reg(['add', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'MihomoStandalone', '/t', 'REG_SZ', '/d', command, '/f'])
+  else { try { reg(['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'MihomoStandalone', '/f']) } catch {} }
+  settings.autostart = enabled
+}
+
+async function startEngine() {
+  if (!fs.existsSync(configFile)) throw new Error('请先导入订阅')
+  if (await controllerAlive()) return false
+  if (engine && !engine.killed) return true
+  engine = spawn(mihomo, ['-d', root, '-f', configFile], { cwd: root, windowsHide: true, stdio: 'ignore' })
+  engine.on('exit', () => {
+    engine = null
+    const settings = loadSettings()
+    if (settings.systemProxyEnabled) { try { setSystemProxy(false, settings); saveSettings(settings) } catch {} }
+  })
+  for (let i = 0; i < 15; i++) { if (await controllerAlive()) return true; await new Promise(resolve => setTimeout(resolve, 300)) }
+  throw new Error('代理服务启动失败，请检查配置文件')
+}
+
+async function stopEngine() {
+  if (engine && !engine.killed) { engine.kill(); engine = null; return true }
+  if (await controllerAlive()) throw new Error('当前代理由其他进程启动，请在原窗口停止')
+  return false
+}
+
+function startStats() {
+  if (stats && !stats.killed) return
+  stats = spawn(node, [statsScript, '--duration', '0'], { cwd: root, windowsHide: true, stdio: 'ignore' })
+  stats.on('exit', () => { stats = null })
+}
+
+function stopStats() { if (stats && !stats.killed) { stats.kill(); stats = null } }
+
+async function state() {
+  const settings = loadSettings()
+  return {
+    configured: fs.existsSync(configFile),
+    engineRunning: Boolean(engine && !engine.killed) || await controllerAlive(),
+    engineOwned: Boolean(engine && !engine.killed),
+    statsRunning: Boolean(stats && !stats.killed),
+    autostart: Boolean(settings.autostart),
+    systemProxy: Boolean(settings.systemProxyEnabled),
+    reportAvailable: fs.existsSync(reportFile)
+  }
+}
+
+async function handle(request, response) {
+  if (request.method === 'OPTIONS') { response.writeHead(204, { 'Access-Control-Allow-Origin': 'http://127.0.0.1:19091', 'Access-Control-Allow-Headers': 'Content-Type, X-Mihomo-Control-Token' }); response.end(); return }
+  if (request.headers['x-mihomo-control-token'] !== token()) { sendJson(response, 401, { error: '未授权' }); return }
+  const url = new URL(request.url, 'http://127.0.0.1')
+  try {
+    if (request.method === 'GET' && url.pathname === '/api/state') { sendJson(response, 200, await state()); return }
+    if (request.method === 'GET' && url.pathname === '/api/config') { sendJson(response, 200, { content: fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : '' }); return }
+    if (request.method === 'GET' && url.pathname === '/api/report') { sendJson(response, 200, fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, 'utf8')) : null); return }
+    const body = request.method === 'POST' ? JSON.parse(await readBody(request) || '{}') : null
+    if (request.method === 'POST' && url.pathname === '/api/config') { await writeConfig(body.content); sendJson(response, 200, { ok: true }); return }
+    if (request.method === 'POST' && url.pathname === '/api/import') { sendJson(response, 200, { ok: true, message: await runImport(body.mode, body.kind, body.data) }); return }
+    if (request.method === 'POST' && url.pathname === '/api/egress') { sendJson(response, 200, { ok: true, message: await saveEgress(body) }); return }
+    if (request.method === 'POST' && url.pathname === '/api/engine') { const ok = body.enabled ? await startEngine() : await stopEngine(); sendJson(response, 200, { ok, state: await state() }); return }
+    if (request.method === 'POST' && url.pathname === '/api/setting') {
+      const settings = loadSettings()
+      if (body.name === 'autostart') setAutostart(Boolean(body.value), settings)
+      else if (body.name === 'systemProxy') { if (body.value && !(await controllerAlive())) throw new Error('请先启动代理服务'); setSystemProxy(Boolean(body.value), settings) }
+      else if (body.name === 'stats') { if (body.value) { if (!(await controllerAlive())) throw new Error('请先启动代理服务'); startStats() } else stopStats(); settings.statsEnabled = Boolean(body.value) }
+      else throw new Error('设置项无效')
+      saveSettings(settings); sendJson(response, 200, { ok: true, state: await state() }); return
+    }
+    sendJson(response, 404, { error: '未找到接口' })
+  } catch (error) { sendJson(response, 400, { error: error.message || '操作失败' }) }
+}
+
+ensurePrivate()
+const server = http.createServer((request, response) => handle(request, response))
+server.listen(port, '127.0.0.1', () => console.log(`Mihomo control bridge listening on 127.0.0.1:${port}`))
+const saved = loadSettings()
+if (saved.statsEnabled) { try { startStats() } catch {} }
+function cleanup() { const settings = loadSettings(); if (settings.systemProxyEnabled) { try { setSystemProxy(false, settings); saveSettings(settings) } catch {} }; stopStats(); if (engine) engine.kill(); server.close() }
+process.on('SIGINT', () => { cleanup(); process.exit(0) })
+process.on('SIGTERM', () => { cleanup(); process.exit(0) })
+process.on('exit', cleanup)
+
+module.exports = { normalize: value => String(value || '').trim(), readReg }

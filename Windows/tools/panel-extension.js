@@ -1,0 +1,78 @@
+/* Optional Zashboard quick-settings panel. Loaded by the local package's index.html. */
+(() => {
+  const query = new URLSearchParams(location.search)
+  const helper = query.get('mihomoHelper') || 'http://127.0.0.1:19092'
+  const token = query.get('mihomoToken')
+  if (!token || document.getElementById('mihomo-control-entry')) return
+  const cleanUrl = new URL(location.href)
+  cleanUrl.searchParams.delete('mihomoHelper')
+  cleanUrl.searchParams.delete('mihomoToken')
+  history.replaceState(null, '', cleanUrl)
+
+  const api = async (path, options = {}) => {
+    const response = await fetch(`${helper}${path}`, {
+      ...options,
+      headers: { 'Content-Type': 'application/json', 'X-Mihomo-Control-Token': token, ...(options.headers || {}) }
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
+    return data
+  }
+  const css = document.createElement('style')
+  css.textContent = `
+    #mihomo-control-entry{position:fixed;right:18px;bottom:18px;z-index:2147483000;border:0;border-radius:999px;background:#2563eb;color:white;padding:10px 16px;font:600 14px system-ui;box-shadow:0 8px 24px #0003;cursor:pointer}
+    #mihomo-control-mask{position:fixed;inset:0;z-index:2147483001;background:#0f172a80;display:flex;align-items:center;justify-content:center;padding:24px;font:14px system-ui;color:#172033}
+    .mihomo-control{width:min(900px,96vw);max-height:92vh;overflow:auto;background:#f8fafc;border-radius:18px;box-shadow:0 20px 70px #0005;padding:22px}
+    .mihomo-control h2{margin:0;font-size:21px}.mihomo-control h3{margin:20px 0 8px;font-size:15px}.mi-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.mi-close{border:0;background:transparent;font-size:24px;cursor:pointer;color:#64748b}.mi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}.mi-card{background:white;border:1px solid #dbe2ea;border-radius:12px;padding:12px}.mi-card strong{display:block;margin-bottom:5px}.mi-help{font-size:12px;color:#64748b;line-height:1.45}.mi-info{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border:1px solid #94a3b8;border-radius:50%;font-size:11px;color:#64748b;cursor:help}.mi-switch{width:100%;border:1px solid #cbd5e1;background:#fff;border-radius:9px;padding:8px;text-align:left;cursor:pointer}.mi-switch.on{border-color:#2563eb;background:#eff6ff;color:#1d4ed8}.mi-switch b{float:right}.mi-row{display:flex;gap:8px;align-items:center;margin:7px 0}.mi-row>*:first-child{flex:1}.mi-input,.mi-select,.mi-textarea{box-sizing:border-box;width:100%;border:1px solid #cbd5e1;border-radius:8px;padding:8px;background:white;color:#172033}.mi-textarea{min-height:280px;font:12px ui-monospace,Consolas,monospace;resize:vertical}.mi-button{border:1px solid #94a3b8;background:white;border-radius:8px;padding:8px 12px;cursor:pointer}.mi-button.primary{background:#2563eb;color:#fff;border-color:#2563eb}.mi-button:disabled{opacity:.5;cursor:not-allowed}.mi-status{min-height:22px;color:#475569;margin-top:10px}.mi-status.error{color:#b91c1c}.mi-status.ok{color:#15803d}.mi-report{max-height:170px;overflow:auto;background:#0f172a;color:#e2e8f0;border-radius:8px;padding:9px;font:12px ui-monospace,Consolas,monospace;white-space:pre-wrap}
+  `
+  document.head.appendChild(css)
+  const entry = document.createElement('button')
+  entry.id = 'mihomo-control-entry'; entry.textContent = '⚙ 设置'
+  document.body.appendChild(entry)
+  let mask, state
+  const info = text => `<span class="mi-info" title="${text.replaceAll('"', '&quot;')}">i</span>`
+  const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+  const message = (text, error = false) => { const node = mask?.querySelector('.mi-status'); if (node) { node.textContent = text; node.className = `mi-status ${error ? 'error' : 'ok'}` } }
+  async function refresh() { state = await api('/api/state'); renderState() }
+  function renderState() {
+    if (!mask) return
+    const root = mask.querySelector('.mi-content')
+    root.querySelector('[data-setting="engine"]').className = `mi-switch ${state.engineRunning ? 'on' : ''}`
+    root.querySelector('[data-setting="engine"] b').textContent = state.engineRunning ? '开' : '关'
+    for (const name of ['autostart', 'systemProxy', 'stats']) {
+      const button = root.querySelector(`[data-setting="${name}"]`)
+      const value = name === 'systemProxy' ? state.systemProxy : name === 'stats' ? state.statsRunning : state.autostart
+      button.className = `mi-switch ${value ? 'on' : ''}`; button.querySelector('b').textContent = value ? '开' : '关'
+    }
+    root.querySelector('.mi-engine-note').textContent = state.engineRunning ? '代理服务正在运行。配置修改需要先关闭代理。' : '代理服务已停止，可以导入订阅或保存配置。'
+    root.querySelector('[data-config-save]').disabled = state.engineRunning
+  }
+  async function setting(name, value) { try { const result = await api('/api/setting', { method: 'POST', body: JSON.stringify({ name, value }) }); state = result.state; renderState(); message('设置已保存') } catch (error) { message(error.message, true) } }
+  function createModal() {
+    mask = document.createElement('div'); mask.id = 'mihomo-control-mask'
+    mask.innerHTML = `<div class="mihomo-control"><div class="mi-head"><div><h2>Mihomo 控制中心</h2><div class="mi-help">把常用操作放到这里，专业人员仍可直接编辑 config.yaml ${info('所有操作只连接本机 127.0.0.1，不会把控制接口暴露到局域网。')}</div></div><button class="mi-close">×</button></div><div class="mi-content">
+      <h3>运行开关</h3><div class="mi-grid">
+        <div class="mi-card"><strong>代理服务 ${info('启动或停止本工具自己的 Mihomo。不会自动接管其他 VPN 客户端。')}</strong><button class="mi-switch" data-setting="engine">本机 Mihomo <b>关</b></button><div class="mi-help mi-engine-note"></div></div>
+        <div class="mi-card"><strong>开机自启 ${info('写入当前 Windows 用户的启动项，不需要管理员权限。')}</strong><button class="mi-switch" data-setting="autostart">随 Windows 启动 <b>关</b></button><div class="mi-help">启动后仍由你决定是否开启系统代理。</div></div>
+        <div class="mi-card"><strong>Windows 系统代理 ${info('开启后将 Windows WinINet 代理设为 127.0.0.1:17901，关闭时恢复原设置。默认关闭。')}</strong><button class="mi-switch" data-setting="systemProxy">系统代理 <b>关</b></button><div class="mi-help">只在代理服务运行时允许开启。</div></div>
+        <div class="mi-card"><strong>流量统计 ${info('只读采样本机连接表，收集规则未命中的域名，不会自动修改规则。')}</strong><button class="mi-switch" data-setting="stats">采样未命中域名 <b>关</b></button><div class="mi-help">报告位于 reports/traffic-stats.json。</div></div>
+      </div>
+      <h3>订阅导入 ${info('导入前会要求代理服务停止。HTTPS 地址只请求原地址，不跟随跳转。')}</h3><div class="mi-card"><div class="mi-row"><select class="mi-select" data-import-kind><option value="normal">普通 Clash / Mihomo</option><option value="wms">WMSXWD 专用订阅</option></select><input class="mi-input" type="file" accept=".yaml,.yml,text/yaml,text/plain" data-import-file></div><div class="mi-row"><input class="mi-input" placeholder="或粘贴 HTTPS 订阅地址" data-import-url><button class="mi-button primary" data-import>导入订阅</button></div><div class="mi-help">本地 YAML 或 HTTPS 原始订阅二选一。导入会保留本工具的分流模板和二跳设置。</div></div>
+      <h3>ISP / 住宅代理 ${info('保存后会加入 AI 链路可选出口。移除最后一个出口后，AI 回到 VPN 单跳。')}</h3><div class="mi-card"><div class="mi-row"><select class="mi-select" data-egress-name><option>ISP</option><option>住宅</option></select><select class="mi-select" data-egress-type><option value="http">HTTP</option><option value="socks5">SOCKS5</option><option value="remove">移除</option></select></div><div class="mi-row"><input class="mi-input" placeholder="代理地址" data-egress-server><input class="mi-input" placeholder="端口" inputmode="numeric" data-egress-port></div><div class="mi-row"><input class="mi-input" placeholder="用户名" data-egress-user><input class="mi-input" placeholder="密码" type="password" data-egress-pass><button class="mi-button primary" data-egress-save>保存</button></div><div class="mi-help">凭据只写入当前用户的 private/config.yaml。保存前请停止代理服务。</div></div>
+      <h3>config.yaml ${info('这里显示完整配置。保存前会用官方 Mihomo -t 校验，校验失败不会覆盖原文件。')}</h3><div class="mi-card"><textarea class="mi-textarea" data-config></textarea><div class="mi-row"><button class="mi-button" data-config-load>读取配置</button><button class="mi-button primary" data-config-save>校验并保存</button></div><div class="mi-help">保存后重新开启代理服务才会加载新配置。请勿把包含节点凭据的内容发送给他人。</div></div>
+      <h3>未命中概览</h3><div class="mi-card"><button class="mi-button" data-report>读取统计报告</button><pre class="mi-report" data-report-view>尚未读取报告</pre></div><div class="mi-status"></div>
+    </div></div>`
+    document.body.appendChild(mask)
+    mask.querySelector('.mi-close').onclick = () => { mask.remove(); mask = null }
+    mask.onclick = event => { if (event.target === mask) { mask.remove(); mask = null } }
+    mask.querySelector('[data-setting="engine"]').onclick = async () => { try { const enabled = !state.engineRunning; const result = await api('/api/engine', { method: 'POST', body: JSON.stringify({ enabled }) }); state = result.state; renderState(); message(enabled ? '代理服务已启动' : '代理服务已停止') } catch (error) { message(error.message, true) } }
+    for (const name of ['autostart', 'systemProxy', 'stats']) mask.querySelector(`[data-setting="${name}"]`).onclick = () => { const current = name === 'systemProxy' ? state.systemProxy : name === 'stats' ? state.statsRunning : state.autostart; setting(name, !current) }
+    mask.querySelector('[data-import]').onclick = async () => { try { const file = mask.querySelector('[data-import-file]').files[0]; const url = mask.querySelector('[data-import-url]').value.trim(); if (!file && !url) throw new Error('请选择 YAML 文件或填写 HTTPS 地址'); const data = file ? await file.text() : url; const mode = file ? 'file' : 'https'; if (mode === 'https' && !/^https:\/\//i.test(data)) throw new Error('只接受 HTTPS 地址'); message('正在导入，请稍候'); const result = await api('/api/import', { method: 'POST', body: JSON.stringify({ mode, kind: mask.querySelector('[data-import-kind]').value, data }) }); message(result.message || '导入完成'); await refresh() } catch (error) { message(error.message, true) } }
+    mask.querySelector('[data-egress-save]').onclick = async () => { try { const type = mask.querySelector('[data-egress-type]').value; const value = { name: mask.querySelector('[data-egress-name]').value, type }; if (type !== 'remove') Object.assign(value, { server: mask.querySelector('[data-egress-server]').value.trim(), port: Number(mask.querySelector('[data-egress-port]').value), username: mask.querySelector('[data-egress-user]').value, password: mask.querySelector('[data-egress-pass]').value }); message('正在保存'); const result = await api('/api/egress', { method: 'POST', body: JSON.stringify(value) }); message(result.message || '代理服务商已保存'); await refresh() } catch (error) { message(error.message, true) } }
+    mask.querySelector('[data-config-load]').onclick = async () => { try { mask.querySelector('[data-config]').value = (await api('/api/config')).content; message('配置已读取') } catch (error) { message(error.message, true) } }
+    mask.querySelector('[data-config-save]').onclick = async () => { try { message('正在校验'); await api('/api/config', { method: 'POST', body: JSON.stringify({ content: mask.querySelector('[data-config]').value }) }); message('配置已校验并保存，重新启动代理后生效'); await refresh() } catch (error) { message(error.message, true) } }
+    mask.querySelector('[data-report]').onclick = async () => { try { const report = await api('/api/report'); if (!report) throw new Error('还没有统计报告'); const lines = report.unmatched.slice(0, 100).map(item => `${item.host}  ${item.total} B  ${item.connections} connections`).join('\n'); mask.querySelector('[data-report-view]').textContent = lines || '没有发现未命中的域名'; message(`报告已读取，共 ${report.unmatched.length} 个未命中域名`) } catch (error) { message(error.message, true) } }
+    refresh().catch(error => message(error.message, true))
+  }
+  entry.onclick = createModal
+})()

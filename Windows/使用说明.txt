@@ -25,3 +25,6 @@
 - 离线自检可在完成导入后于本目录执行 tools\node.exe tools\check.cjs。仅用模拟代理和隔离端口。
 四、流量统计
 在 Mihomo.cmd 中选择 5，默认每 5 秒读取一次本机控制器连接表，持续 5 分钟。报告保存到 reports\traffic-stats.json，包含域名、上传下载字节数、连接数、规则标签和未命中清单。它只生成待审核数据，不会自动把域名加入规则。可用 tools\node.exe tools\stats.cjs --once 只采样一次，或用 --interval 秒数 --duration 秒数调整采样。
+
+五、面板控制中心
+启动独立内核后打开 Panel.cmd，在 Zashboard 右下角点击“设置”。可以直接导入订阅、保存 ISP 或住宅代理、切换代理服务、设置当前用户开机自启、选择是否接管 Windows 系统代理、打开流量统计，并读取或编辑完整 private\config.yaml。保存配置前会用官方内核校验，代理运行时不会覆盖配置。控制中心只监听 127.0.0.1，不会暴露到局域网。

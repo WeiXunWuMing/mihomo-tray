@@ -31,6 +31,12 @@ Windows 模板先处理下载域名，再处理下载规则集，然后处理 AI
 在 Windows 管理菜单选择“5 流量统计”，或在包目录运行 `tools\node.exe tools\stats.cjs`。工具只读取本机 Mihomo 控制器的 `/connections`，按域名累计采样期间的上传、下载字节数，并把规则为空、MATCH、UNKNOWN 的连接列入“未命中”清单，报告写入 `reports/traffic-stats.json`。
 
 它不会自动修改规则、配置、系统代理、TUN、DNS 或路由。短连接可能在采样间隔外消失，IP 字面量连接不会列入域名统计。
+
+## 面板控制中心
+
+打开 Zashboard 时，右下角会出现“设置”按钮。这里可以导入普通或 WMSXWD 订阅、保存 ISP / 住宅代理、启动或停止本工具的 Mihomo、设置当前用户开机自启、切换 Windows 系统代理、开启流量统计，并查看或编辑完整 `private/config.yaml`。
+
+配置编辑会先执行官方内核校验，代理运行时禁止覆盖配置。所有控制接口只绑定 `127.0.0.1`，凭据不会发送到网络。系统代理开关默认关闭，关闭时恢复开启前的 Windows 代理设置。
 ## Clash Verge Rev
 
 `Clash-Verge-Rev.js` 是在原订阅扩展脚本中增加 AI 二跳和下载例外的通用脚本。它保留原订阅规则，并创建 `WMSXWD · 客户端` 组和各 AI 服务组。不要同时运行 Windows 独立包和扩展脚本。

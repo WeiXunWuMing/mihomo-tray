@@ -7,6 +7,8 @@ $OutputEncoding=[Text.UTF8Encoding]::new()
 $exe=Join-Path $root 'mihomo.exe'
 $private=Join-Path $root 'private'
 $file=Join-Path $private 'config.yaml'
+$helper=Join-Path $PSScriptRoot 'control.cjs'
+$helperTokenFile=Join-Path $private 'control.token'
 $config=if(Test-Path -LiteralPath $file){[IO.File]::ReadAllText($file)}
 function Protect-ConfigFolder {
     if(!(Test-Path -LiteralPath $private)){New-Item -ItemType Directory -Path $private | Out-Null}
@@ -31,6 +33,21 @@ function Invoke-LabImport([string]$Mode,[string]$Data,[string]$Kind='normal') {
     $Data | & "$PSScriptRoot\node.exe" "$PSScriptRoot\import.cjs" $Mode $Kind
     if ($LASTEXITCODE) {throw '未应用更改。'}
 }
+function Start-ControlHelper {
+    Protect-ConfigFolder
+    $listener=Get-NetTCPConnection -LocalPort 19092 -State Listen -ErrorAction SilentlyContinue |
+        Where-Object {$_.LocalAddress -eq '127.0.0.1'}
+    if(!$listener){
+        if(!(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'node.exe'))){throw '缺少本地 Node.js 运行时。'}
+        Start-Process -FilePath (Join-Path $PSScriptRoot 'node.exe') -ArgumentList @($helper) -WorkingDirectory $root -WindowStyle Hidden
+        for($i=0;$i -lt 20;$i++){
+            Start-Sleep -Milliseconds 200
+            if((Test-Path -LiteralPath $helperTokenFile) -and (Get-NetTCPConnection -LocalPort 19092 -State Listen -ErrorAction SilentlyContinue | Where-Object {$_.LocalAddress -eq '127.0.0.1'}) ){break}
+        }
+    }
+    if(!(Test-Path -LiteralPath $helperTokenFile)){throw '控制中心未启动。'}
+    (Get-Content -LiteralPath $helperTokenFile -Raw).Trim()
+}
 function Read-MaskedValue([string]$Prompt) {
     $secure=Read-Host $Prompt -AsSecureString
     [Net.NetworkCredential]::new('', $secure).Password
@@ -54,6 +71,7 @@ try {
             if (($net.GetActiveUdpListeners() | Where-Object {$_.Port -eq 17901})) {throw 'UDP 17901 被占用。'}
             if ((Get-FileHash -LiteralPath $exe).Hash -ne 'A4FBF2B8BC2B5416CE2D0D392AC59F2E0A234EA4FCF635B66BD21E62EA9641B9') {throw '内核与已验证版本不一致。'}
             if (!(Test-Path -LiteralPath "$root\zashboard\dist\index.html")) {throw '缺少本地面板。'}
+            Start-ControlHelper | Out-Null
             Write-Host '保留本窗口。双击 Panel.cmd 打开面板。在本窗口按 Ctrl+C 停止。' -ForegroundColor Cyan
             Write-Host '只在应用内设置代理 127.0.0.1:17901。'
             & $exe -d $root -f $file
@@ -61,6 +79,7 @@ try {
         }
         'Panel' {
             if (!(Get-LabListener)) {throw '请先双击 Start.cmd 启动独立内核。'}
+            $helperToken=Start-ControlHelper
             $key=[regex]::Match($config,'(?m)^secret: ([a-f0-9]{64})\r?$').Groups[1].Value
             if (!$key) {throw '未找到控制器密钥。'}
             $req=[Net.HttpWebRequest]::Create("$base/version")
@@ -72,7 +91,7 @@ try {
             Write-Host '按 C 将控制器密钥复制到剪贴板，其他键仅打开面板。'
             $copy=([Console]::ReadKey($true).Key -eq 'C')
             if($copy){Add-Type -AssemblyName System.Windows.Forms;Set-Clipboard -Value $key}
-            $url="$base/ui/?disableTunMode=1&disableUpgradeCore=1"
+            $url="$base/ui/?disableTunMode=1&disableUpgradeCore=1&mihomoHelper=http%3A%2F%2F127.0.0.1%3A19092&mihomoToken=$helperToken"
             Start-Process -FilePath $url
             if ($copy) {
                 Write-Host '请粘贴密钥连接。30 秒后将清除剪贴板中未被替换的密钥。'
