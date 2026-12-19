@@ -1085,6 +1085,52 @@ fn inspect_local_policy() {
             vpn.policy(host)
         );
     }
+    if let Ok(Some(front)) = &vpn.uplink {
+        // Replay the Windows handoff against the same live VPN rules, without touching WinINet.
+        let old = vpn.local.address.port();
+        let entry =
+            crate::endpoint::Endpoint::new(front.address.ip().to_string(), front.address.port());
+        let protocol = if front.socks5 {
+            crate::endpoint::ProxyProtocol::Socks5
+        } else {
+            crate::endpoint::ProxyProtocol::Http
+        };
+        report.system_proxy.endpoint = Some(entry.clone());
+        report.system_proxy.protocol = Some(protocol);
+        report.system_proxy.server = Some(entry.to_string());
+        for c in &mut report.proxy_candidates {
+            if c.endpoint == entry {
+                c.protocol = Some(protocol);
+            }
+        }
+        for stopped in [false, true] {
+            if stopped {
+                report.listeners.retain(|l| l.pid != vpn.local.pid);
+                report
+                    .controllers
+                    .retain(|c| Some(c) != vpn.local.controller.as_ref());
+                report.proxy_candidates.retain(|c| c.endpoint.port != old);
+            }
+            report.select_proxy();
+            let client = discovery::client_for_report(&report).unwrap();
+            assert_eq!(
+                Some(client.controller()),
+                upstream.as_ref().unwrap().controller.as_ref()
+            );
+            assert!(uplink_client(&report).is_none());
+            let solo = Vpn::discover(&report, upstream.as_ref(), None).unwrap();
+            assert_eq!(solo.local.address, front.address);
+            assert!(matches!(solo.uplink, Ok(None)));
+            for host in ["chatgpt.com", "api.openai.com"] {
+                let decision = solo.policy(host);
+                assert_eq!(decision, front.rules.lookup(host, 443));
+                println!(
+                    "Rehearsal old_stopped={stopped} / VPN {} / {host} {decision:?}",
+                    entry.port
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

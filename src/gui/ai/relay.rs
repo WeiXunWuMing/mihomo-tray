@@ -63,6 +63,17 @@ pub(in crate::gui) fn local_dialer(
             {
                 continue;
             }
+            // After migration the former dialer is the Windows entry itself, owned by a different core.
+            if report.system_controller().is_some_and(|(system, owner)| {
+                Some(system) == report.selected_proxy.as_ref()
+                    && endpoint.same_address(system)
+                    && report
+                        .configured_controller
+                        .as_ref()
+                        .is_some_and(|old| old != &owner.endpoint)
+            }) {
+                continue;
+            }
             let err = "本机前置代理不明确或已离线，已暂停双跳";
             let address = endpoint
                 .socket_addr()
@@ -154,13 +165,7 @@ impl Vpn {
                 .filter(|t| t.controller.as_ref() == Some(&link.controller.endpoint))
                 .ok_or(err)?;
             let port = link.address.port();
-            let protocol_matches = match rt.inbounds.get(&port).copied() {
-                Some("DEFAULT-MIXED") => true,
-                Some("DEFAULT-HTTP") => !link.socks5,
-                Some("DEFAULT-SOCKS") => link.socks5,
-                _ => false,
-            };
-            if !active || !selected || !protocol_matches || !rt.proxies_available {
+            if !active || !selected || !supports_inbound(rt, port, link.socks5) {
                 return Err(err);
             }
             let rules = Policy::compile(report, rt, port);
@@ -225,6 +230,16 @@ impl Vpn {
     pub async fn test(&self, profile: &Profile, consent: &Arc<AtomicBool>) -> Result<Duration> {
         self.first()?.test(profile, consent).await
     }
+}
+
+fn supports_inbound(rt: &RuntimeRoutingSnapshot, port: u16, socks5: bool) -> bool {
+    rt.proxies_available
+        && match rt.inbounds.get(&port).copied() {
+            Some("DEFAULT-MIXED") => true,
+            Some("DEFAULT-HTTP") => !socks5,
+            Some("DEFAULT-SOCKS") => socks5,
+            _ => false,
+        }
 }
 
 fn exits(rt: &RuntimeRoutingSnapshot) -> Arc<[String]> {
@@ -307,11 +322,16 @@ impl Hop {
             ProxyProtocol::Https => return None,
         };
         let mut rules = Policy::default();
+        let mut verify_always = false;
         if linked {
             let runtime = runtime.filter(|r| {
                 r.controller.as_ref() == report.primary_controller().map(|c| &c.endpoint)
             })?;
-            if runtime.mode.eq_ignore_ascii_case("direct") {
+            verify_always = report.configured_controller.is_some()
+                && report.configured_controller != runtime.controller;
+            if runtime.mode.eq_ignore_ascii_case("direct")
+                || (verify_always && !supports_inbound(runtime, address.port(), socks5))
+            {
                 return None;
             }
             rules = Policy::compile(report, runtime, address.port());
@@ -324,7 +344,7 @@ impl Hop {
         Some(Self {
             address,
             pid: listener.pid,
-            verify_always: false,
+            verify_always,
             socks5,
             controller: report.primary_controller().filter(|_| linked).cloned(),
             exits: runtime.map(exits).unwrap_or_default(),
@@ -944,6 +964,62 @@ proxy-groups:
     }
 
     #[test]
+    fn standalone_vpn_ignores_a_retired_trays_dialer_only_with_a_verified_owner() {
+        let (mut report, _, mut front) = linked_fixture(7891, 7890, 9092);
+        report.system_proxy.enabled = true;
+        report.system_proxy.endpoint = Some(Endpoint::local(7890));
+        report.system_proxy.protocol = Some(ProxyProtocol::Http);
+        report.proxy_candidates = [7891, 7890]
+            .map(|port| crate::discovery::Candidate {
+                endpoint: Endpoint::local(port),
+                protocol: Some(ProxyProtocol::Http),
+                protocol_source: None,
+                score: i32::from(port),
+                reasons: Vec::new(),
+                tcp_ok: true,
+            })
+            .into();
+        report.select_proxy();
+        assert_eq!(report.selected_proxy, report.system_proxy.endpoint);
+        assert_eq!(
+            report.primary_controller().unwrap().endpoint,
+            Endpoint::local(9092)
+        );
+        assert!(Vpn::discover(&report, Some(&front), None)
+            .unwrap()
+            .route("chatgpt.com", Target::Isp)
+            .is_ok());
+        report.listeners.retain(|l| l.pid != 123);
+        report.controllers.remove(0);
+        report.proxy_candidates[0].tcp_ok = false;
+        report.select_proxy();
+        let discover =
+            |r: &DiscoveryReport, rt: &RuntimeRoutingSnapshot| Vpn::discover(r, Some(rt), None);
+        let vpn = discover(&report, &front).unwrap();
+        assert!(matches!(vpn.uplink, Ok(None)));
+        assert!(vpn.local.needs_consent(&profile(false)));
+        let (hop, line) = vpn.route("chatgpt.com", Target::Isp).unwrap();
+        assert_eq!((hop.address.port(), line), (7890, Target::Isp));
+        assert_eq!(
+            vpn.route("original.openai.com", Target::Isp).unwrap().1,
+            Target::LocalDefault
+        );
+        assert!(vpn.route("deny.openai.com", Target::Isp).is_err());
+
+        let blocked = |r: &DiscoveryReport, rt: &RuntimeRoutingSnapshot| {
+            assert!(discover(r, rt).is_none_or(|v| v.route("chatgpt.com", Target::Isp).is_err()));
+        };
+        front.inbounds.insert(7890, "DEFAULT-SOCKS");
+        blocked(&report, &front);
+        front.inbounds.insert(7890, "DEFAULT-MIXED");
+        report.system_proxy.endpoint = Some(Endpoint::local(7891));
+        blocked(&report, &front);
+        report.system_proxy.endpoint = report.selected_proxy.clone();
+        report.controllers.clear();
+        blocked(&report, &front);
+    }
+
+    #[test]
     fn only_the_declared_active_vpn_can_carry_the_second_hop() {
         let (mut report, mut primary, mut front) = linked_fixture(7891, 7890, 9092);
         let check = |report: &DiscoveryReport,
@@ -1007,18 +1083,30 @@ proxy-groups:
     }
 
     #[test]
-    fn linked_vpn_verifies_each_socket_before_auth_and_keeps_downloads_on_base() {
-        let check = async {
+    fn linked_and_standalone_vpn_verify_before_auth_and_keep_downloads_on_base() {
+        let check = |standalone| async move {
             let base = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ctl = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = first.local_addr().unwrap().port();
-            let (report, primary, front) = linked_fixture(
+            let (mut report, primary, front) = linked_fixture(
                 base.local_addr().unwrap().port(),
                 port,
                 ctl.local_addr().unwrap().port(),
             );
-            let vpn = Vpn::discover(&report, Some(&primary), Some(&front)).unwrap();
+            let mut base = Some(base);
+            let vpn = if standalone {
+                base = None;
+                report.listeners.retain(|l| l.pid != 123);
+                report.controllers.remove(0);
+                report.system_proxy.enabled = true;
+                report.selected_proxy = Some(Endpoint::local(port));
+                report.system_proxy.endpoint = report.selected_proxy.clone();
+                Vpn::discover(&report, Some(&front), None)
+            } else {
+                Vpn::discover(&report, Some(&primary), Some(&front))
+            }
+            .unwrap();
             let mut routes = Routes::default();
             routes.put(Target::Isp, profile(false)).unwrap();
             routes.put(Target::Residential, profile(true)).unwrap();
@@ -1049,6 +1137,7 @@ proxy-groups:
                     api.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
                     accept_hop(&mut peer, socks, true, host, 443).await;
                 }
+                let base = base.unwrap_or(first);
                 for host in ["desktop-release.openai.com", "claude.ai", "www.google.com"] {
                     let mut peer = BufReader::new(base.accept().await.unwrap().0);
                     accept_hop(&mut peer, false, false, host, 443).await;
@@ -1072,9 +1161,13 @@ proxy-groups:
             server.await.unwrap();
             assert!(plan.open("chatgpt.com").await.is_err());
         };
-        runtime()
-            .unwrap()
-            .block_on(async { timeout(Duration::from_secs(6), check).await.unwrap() });
+        runtime().unwrap().block_on(async {
+            for standalone in [false, true] {
+                timeout(Duration::from_secs(6), check(standalone))
+                    .await
+                    .unwrap();
+            }
+        });
     }
 
     #[test]

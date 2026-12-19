@@ -485,10 +485,20 @@ mod tests {
     #[test]
     #[ignore = "Requires the Windows AutoProxy service. Evaluates only a loopback PAC without changing system settings."]
     fn windows_evaluates_generated_script() {
+        for server in ["127.0.0.1:7891", "127.0.0.1:7890"] {
+            evaluate_script(server);
+        }
+    }
+
+    fn evaluate_script(server: &str) {
         use windows_sys::Win32::Networking::WinHttp::*;
         let rt = crate::gui::ai::relay::runtime().unwrap();
-        let addr = original().server.parse().unwrap();
-        let (url, task) = host_pac(&rt, script(&original(), addr).unwrap()).unwrap();
+        let state = State {
+            server: server.into(),
+            ..original()
+        };
+        let addr = server.parse().unwrap();
+        let (url, task) = host_pac(&rt, script(&state, addr).unwrap()).unwrap();
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
         let pac = wide(&url);
         let mut options = WINHTTP_AUTOPROXY_OPTIONS {
@@ -504,11 +514,11 @@ mod tests {
                 ("https://chatgpt.com/", ENTRY),
                 ("https://api.openai.com/", ENTRY),
                 ("https://gemini.google.com/", ENTRY),
-                ("https://downloads.claude.ai/", "127.0.0.1:7891"),
-                ("https://notopenai.com/", "127.0.0.1:7891"),
-                ("http://chatgpt.com/", "127.0.0.1:7891"),
-                ("https://openai.com:8443/", "127.0.0.1:7891"),
-                ("https://example.org/", "127.0.0.1:7891"),
+                ("https://downloads.claude.ai/", server),
+                ("https://notopenai.com/", server),
+                ("http://chatgpt.com/", server),
+                ("https://openai.com:8443/", server),
+                ("https://example.org/", server),
                 ("https://10.1.2.3/", ""),
                 ("https://intranet/", ""),
             ] {

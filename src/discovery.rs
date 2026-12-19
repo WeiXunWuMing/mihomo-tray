@@ -89,7 +89,43 @@ pub struct DiscoveryReport {
 }
 
 impl DiscoveryReport {
+    // Only prefer Windows over a saved profile when the proxy and a unique controller share a PID.
+    pub(crate) fn system_controller(&self) -> Option<(&Endpoint, &ControllerInfo)> {
+        let proxy = self.system_proxy.endpoint.as_ref()?;
+        if !self.system_proxy.enabled || !proxy.is_local() {
+            return None;
+        }
+        let mut owners = self.controllers.iter().filter(|c| {
+            c.endpoint.port != proxy.port
+                && c.endpoint.is_local()
+                && crate::routing::ControllerProcessLink {
+                    listeners: &self.listeners,
+                    controller_endpoint: &c.endpoint,
+                }
+                .selected_proxy_shares_controller_process(proxy)
+        });
+        let owner = owners.next()?;
+        owners.next().is_none().then_some((proxy, owner))
+    }
+
+    pub(crate) fn select_proxy(&mut self) {
+        let preferred = self.system_controller().map(|(e, _)| e);
+        let selected = self
+            .proxy_candidates
+            .iter()
+            .filter(|c| c.tcp_ok)
+            .min_by_key(|c| Some(&c.endpoint) != preferred);
+        self.selected_protocol = selected.and_then(|c| c.protocol);
+        self.selected_proxy = selected.map(|c| c.endpoint.clone());
+    }
+
     pub fn primary_controller(&self) -> Option<&ControllerInfo> {
+        if let Some((_, owner)) = self
+            .system_controller()
+            .filter(|(proxy, _)| Some(*proxy) == self.selected_proxy.as_ref())
+        {
+            return Some(owner);
+        }
         self.controllers
             .iter()
             .find(|controller| Some(&controller.endpoint) == self.configured_controller.as_ref())
@@ -674,20 +710,12 @@ pub fn discover_with_cancellation(
     }
     controllers.sort_by_key(|controller| controller.endpoint.to_string());
 
-    let selected_proxy = candidates
-        .iter()
-        .find(|candidate| candidate.tcp_ok)
-        .map(|candidate| candidate.endpoint.clone());
-    let selected_protocol = candidates
-        .iter()
-        .find(|candidate| candidate.tcp_ok)
-        .and_then(|candidate| candidate.protocol);
     let config_routing = config
         .as_ref()
         .map(crate::routing::config_snapshot)
         .unwrap_or_default();
 
-    Ok(DiscoveryReport {
+    let mut report = DiscoveryReport {
         config_path,
         config_error,
         system_proxy,
@@ -696,10 +724,11 @@ pub fn discover_with_cancellation(
         proxy_candidates: candidates,
         controllers,
         configured_controller: configured_endpoint,
-        selected_proxy,
-        selected_protocol,
         config_routing,
-    })
+        ..Default::default()
+    };
+    report.select_proxy();
+    Ok(report)
 }
 
 pub fn extract_groups(value: &serde_json::Value) -> Vec<GroupInfo> {
