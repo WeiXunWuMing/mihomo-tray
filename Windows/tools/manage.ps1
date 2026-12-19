@@ -1,0 +1,119 @@
+﻿param([ValidateSet('Menu','Run','Panel','Import','Egress')][string]$Action='Menu')
+$ErrorActionPreference='Stop'
+$root=Split-Path -Parent $PSScriptRoot
+Set-Location -LiteralPath $root
+$OutputEncoding=[Text.UTF8Encoding]::new()
+[Console]::OutputEncoding=$OutputEncoding
+$exe=Join-Path $root 'mihomo.exe'
+$private=Join-Path $root 'private'
+$file=Join-Path $private 'config.yaml'
+$config=if(Test-Path -LiteralPath $file){[IO.File]::ReadAllText($file)}
+function Protect-ConfigFolder {
+    if(!(Test-Path -LiteralPath $private)){New-Item -ItemType Directory -Path $private | Out-Null}
+    if ((Get-Item -LiteralPath $private -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {throw '私人目录不能是链接。'}
+    $me=[Security.Principal.WindowsIdentity]::GetCurrent().User
+    $sys=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $acl=[Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true,$false)
+    foreach($id in @($me,$sys)){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))}
+    Set-Acl -LiteralPath $private -AclObject $acl
+    $actual=Get-Acl -LiteralPath $private
+    if(!$actual.AreAccessRulesProtected -or @($actual.Access).Count -ne 2){throw '请在自己的 NTFS 本地文件夹中使用。'}
+}
+$base='http://127.0.0.1:19091'
+function Get-LabListener {
+    Get-NetTCPConnection -LocalPort 19091 -State Listen -ErrorAction SilentlyContinue |
+        Where-Object { $_.LocalAddress -eq '127.0.0.1' -and (Get-Process -Id $_.OwningProcess).Path -eq $exe }
+}
+function Invoke-LabImport([string]$Mode,[string]$Data,[string]$Kind='normal') {
+    if (Get-LabListener) { throw '请先在独立版窗口按 Ctrl+C 停止它。不会操作其他代理客户端。' }
+    Protect-ConfigFolder
+    $Data | & "$PSScriptRoot\node.exe" "$PSScriptRoot\import.cjs" $Mode $Kind
+    if ($LASTEXITCODE) {throw '未应用更改。'}
+}
+function Read-MaskedValue([string]$Prompt) {
+    $secure=Read-Host $Prompt -AsSecureString
+    [Net.NetworkCredential]::new('', $secure).Password
+}
+try {
+    if ($Action -eq 'Menu') {
+        Write-Host 'Mihomo    /    独立版 · 本机专用' -ForegroundColor Cyan
+        if (!$config) {Write-Host '首次使用请先选 3 导入自己的节点，然后选 4 添加 ISP 或住宅。' -ForegroundColor Yellow}
+        Write-Host '1  启动独立内核    2  打开 Zashboard    3  导入或更新节点    4  ISP 或住宅代理'
+        $choice=@{'1'='Run';'2'='Panel';'3'='Import';'4'='Egress'}[(Read-Host '输入编号，直接回车退出')]
+        if (!$choice) {return}
+        $Action=$choice
+    }
+    switch ($Action) {
+        'Run' {
+            if (Get-LabListener) {Write-Host '独立内核正在运行。选 2 打开面板。'; break}
+            if(!$config){throw '请先双击 Mihomo.cmd 并选 3 导入自己的订阅。'}
+            $ports=@(17901,19091)
+            $net=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+            if ($net.GetActiveTcpListeners() | Where-Object {$_.Port -in $ports}) {throw '端口被占用，未停止任何进程。'}
+            if (($net.GetActiveUdpListeners() | Where-Object {$_.Port -eq 17901})) {throw 'UDP 17901 被占用。'}
+            if ((Get-FileHash -LiteralPath $exe).Hash -ne 'A4FBF2B8BC2B5416CE2D0D392AC59F2E0A234EA4FCF635B66BD21E62EA9641B9') {throw '内核与已验证版本不一致。'}
+            if (!(Test-Path -LiteralPath "$root\zashboard\dist\index.html")) {throw '缺少本地面板。'}
+            Write-Host '保留本窗口。双击 Panel.cmd 打开面板。在本窗口按 Ctrl+C 停止。' -ForegroundColor Cyan
+            Write-Host '只在应用内设置代理 127.0.0.1:17901。'
+            & $exe -d $root -f $file
+            if ($LASTEXITCODE) {throw '独立版已退出。'}
+        }
+        'Panel' {
+            if (!(Get-LabListener)) {throw '请先双击 Start.cmd 启动独立内核。'}
+            $key=[regex]::Match($config,'(?m)^secret: ([a-f0-9]{64})\r?$').Groups[1].Value
+            if (!$key) {throw '未找到控制器密钥。'}
+            $req=[Net.HttpWebRequest]::Create("$base/version")
+            $req.Proxy=$null; $req.AllowAutoRedirect=$false; $req.Timeout=2000
+            $req.Headers['Authorization']="Bearer $key"
+            $resp=$req.GetResponse()
+            try {if ([int]$resp.StatusCode -ne 200) {throw '面板身份核验失败。'}} finally {$resp.Close()}
+            Write-Host '首次使用请在连接页填写密钥。后端必须是 127.0.0.1:19091。' -ForegroundColor Cyan
+            Write-Host '按 C 将控制器密钥复制到剪贴板，其他键仅打开面板。'
+            $copy=([Console]::ReadKey($true).Key -eq 'C')
+            if($copy){Add-Type -AssemblyName System.Windows.Forms;Set-Clipboard -Value $key}
+            $url="$base/ui/?disableTunMode=1&disableUpgradeCore=1"
+            Start-Process -FilePath $url
+            if ($copy) {
+                Write-Host '请粘贴密钥连接。30 秒后将清除剪贴板中未被替换的密钥。'
+                Start-Sleep -Seconds 30
+                if ((Get-Clipboard -Raw) -ceq $key) {[Windows.Forms.Clipboard]::Clear() }
+            }
+        }
+        'Import' {
+            Write-Host '仅导入节点，保留当前 AI 分流和落地代理。凭据明文保存在 private 目录。' -ForegroundColor Yellow
+            $profileType=@{'1'='wms';'2'='normal'}[(Read-Host '1  WMSXWD    2  其他 Clash / Mihomo 订阅')]
+            if(!$profileType){return}
+            $source=Read-Host '1  本地 YAML 文件    2  官网 HTTPS 订阅链接（直连一次）    其他退出'
+            if($source -eq '1'){
+                $p=(Read-Host '文件路径').Trim('"')
+                if ((Get-Item -LiteralPath $p).Length -gt 4MB){throw '文件过大。'}
+                Invoke-LabImport 'file' ([IO.File]::ReadAllText((Get-Item -LiteralPath $p).FullName)) $profileType
+            } elseif($source -eq '2'){
+                $link=Read-MaskedValue '粘贴完整 HTTPS 地址后回车'
+                $u=$null
+                if(![Uri]::TryCreate($link,[UriKind]::Absolute,[ref]$u) -or $u.Scheme -ne 'https' -or $u.UserInfo -or $u.Fragment){throw '只接受 HTTPS 原始订阅地址。'}
+                Write-Host "将向 $($u.Authority) 直连一次，不跳转，不重试。服务商可以看到本机公网 IP。"
+                if((Read-Host '确认来自官网，输入 YES 继续') -ceq 'YES'){Invoke-LabImport 'https' $link $profileType}
+            }
+        }
+        'Egress' {
+            if(!$config){throw '请先选 3 导入自己的订阅。'}
+            $name=@{'1'='ISP';'2'='住宅'}[(Read-Host '1  ISP    2  住宅')]
+            if(!$name){return}
+            $kind=@{'1'='socks5';'2'='http';'3'='remove'}[(Read-Host '1  SOCKS5    2  HTTP    3  移除')]
+            if(!$kind){return}
+            $p=@{name=$name;type=$kind}
+            if($kind -ne 'remove'){
+                $p.server=(Read-Host '代理地址，不含协议和端口').Trim()
+                $p.port=[int](Read-Host '端口')
+                $p.username=Read-Host '用户名'
+                $p.password=Read-MaskedValue '密码'
+            } else {Write-Host '移除后，失效的选择会回到组内首项。移除最后一条落地后 AI 改走 VPN 单跳。' -ForegroundColor Yellow}
+            if((Read-Host '输入 YES 保存到本机配置') -ceq 'YES'){Invoke-LabImport 'exit' ($p | ConvertTo-Json -Compress)}
+        }
+    }
+} catch {
+    Write-Host ('操作未完成。'+$_.Exception.Message) -ForegroundColor Red
+    exit 1
+}

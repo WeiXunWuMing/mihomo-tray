@@ -1,0 +1,114 @@
+// Only the subscription's outbound nodes are accepted. No provider-supplied routes, listeners or scripts.
+const fs = require('node:fs'), path = require('node:path'), net = require('node:net')
+const {spawnSync} = require('node:child_process')
+const yaml = require('yaml')
+const root = path.dirname(__dirname), file = path.join(root, 'private','config.yaml')
+const template = path.join(__dirname,'template.yaml')
+const limit = 4 * 1024 * 1024
+const check = (ok,msg) => { if (!ok) throw Object.assign(new Error(msg),{safe:true}) }
+const readYaml = text => yaml.parse(text,{maxAliasCount:50,logLevel:'error'})
+const fields = new Set(('name type server port password uuid alterId cipher udp tls sni servername client-fingerprint fingerprint skip-cert-verify alpn network ws-opts grpc-opts reality-opts flow packet-encoding udp-over-tcp udp-over-tcp-version packet-addr ip-version').split(' '))
+function validateEndpoint(p) {
+  check(typeof p.server==='string' && p.server.length<=253 &&
+    (net.isIPv4(p.server)||/^(?!-)[a-z0-9.-]+\.[a-z]{2,}$/i.test(p.server)) &&
+    !/^(?:0\.|10\.|127\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|localhost\b)|\.(?:localhost|local|invalid)$/i.test(p.server) &&
+    Number.isInteger(p.port) && p.port>0 && p.port<=65535,'线路地址或端口无效')
+}
+function importNodes(text,c,wms=false) {
+  const data = readYaml(text), source=data?.proxies
+  const hosts=Object.create(null)
+  check(Array.isArray(source) && source.length>0 && source.length<=500,'订阅不含有效节点')
+  const ids = new Set(['DIRECT','REJECT','GLOBAL','PASS','COMPATIBLE','ISP','住宅',...c['proxy-groups'].map(g=>g.name)])
+  const nodes = source.map(p=>{
+    validateEndpoint(p)
+    check(['anytls','ss','trojan','vless','vmess','hysteria2'].includes(p.type) && typeof p.name==='string' &&
+      p.name.length>0 && p.name.length<128 && !/[\p{C},]/u.test(p.name) && !ids.has(p.name),'不支持的节点类型或重名')
+    ids.add(p.name)
+    check(Object.keys(p).every(k=>fields.has(k)) && (!p.network || ['ws','tcp','grpc'].includes(p.network)),'节点含未审核的字段，已停止导入')
+    return p
+  }).filter(p=>{
+    if(!wms || !p.name.includes('客户端') || net.isIPv4(p.server)) return true
+    // WMSXWD 专用域名需要本人订阅内明确提供对应映射，避免交给公共 DNS。
+    const ip=data.hosts?.[p.server]
+    if(!net.isIPv4(ip)) return false
+    validateEndpoint({server:ip,port:p.port})
+    hosts[p.server]=ip
+    return true
+  })
+  check(nodes.length>0,'没有可用的节点，原配置已保留')
+  c.hosts=hosts
+  const clientNodes=nodes.filter(p=>p.name.includes('客户端'))
+  const preferred=(wms && clientNodes.find(p=>p.type==='anytls' && /美国\s*05(?!\d)/.test(p.name))) || clientNodes[0] || nodes[0]
+  const names=[preferred,...nodes.filter(p=>p!==preferred)].map(p=>p.name)
+  const [vpn,pre,,download]=c['proxy-groups']
+  const clientGroup=c['proxy-groups'].find(g=>g.name==='🔒 WMSXWD 客户端')
+  if(clientGroup) clientGroup.proxies=clientNodes.map(p=>p.name)
+  vpn.proxies=[...(clientGroup && clientNodes.length ? [clientGroup.name] : []),...names]
+  pre.proxies=[vpn.name,...(clientGroup && clientNodes.length ? [clientGroup.name] : []),...names]
+  download.proxies=[vpn.name,...(clientGroup && clientNodes.length ? [clientGroup.name] : []),...names]
+  c.proxies=[...c.proxies.filter(p=>p['dialer-proxy']),...nodes]
+  return {nodes:nodes.length,client:clientNodes.length,preferred:preferred.name,skipped:source.length-nodes.length,mapped:Object.keys(hosts).length,unverified:nodes.filter(p=>p['skip-cert-verify']&&!p.fingerprint).length}
+}
+function setExit(c,p) {
+  const [vpn,pre,ai]=c['proxy-groups']
+  check(['ISP','住宅'].includes(p.name),'仅支持 ISP 和住宅')
+  c.proxies=c.proxies.filter(x=>x.name!==p.name)
+  if(p.type!=='remove'){
+    validateEndpoint(p)
+    check(['http','socks5'].includes(p.type) && [p.username,p.password].every(s=>typeof s==='string'&&!/[\r\n\0]/.test(s)),'二跳参数错误')
+    c.proxies.unshift({name:p.name,type:p.type,server:p.server,port:p.port,username:p.username,password:p.password,udp:false,'dialer-proxy':pre.name})
+  }
+  const out=c.proxies.filter(x=>x['dialer-proxy'] && !x.server.endsWith('.invalid')).map(x=>x.name)
+  const order=[...new Set([...ai.proxies.filter(n=>out.includes(n)),...out])]
+  ai.proxies=[...order,vpn.name]
+  for (const g of c['proxy-groups'].slice(4))if(g.proxies.includes(ai.name))g.proxies=[ai.name,vpn.name,...order]
+}
+function save(c) {
+  const next=yaml.stringify(c,{lineWidth:0,aliasDuplicateObjects:false})
+  const result=spawnSync(path.join(root,'mihomo.exe'),['-t','-d',root,'-f','-'],{input:next,windowsHide:true,timeout:15000})
+  check(result.status===0,'内核校验未通过，原配置已保留')
+  const temp=path.join(root,'private','config-'+require('node:crypto').randomUUID()+'.tmp')
+  try {fs.writeFileSync(temp,next,{flag:'wx'}); fs.renameSync(temp,file)}
+  finally {if(fs.existsSync(temp))fs.unlinkSync(temp)}
+}
+function download(address,wms) {
+  const u=new URL(address)
+  check(!u.username&&!u.password&&!u.hash&&u.protocol==='https:','订阅地址不符合要求')
+  return new Promise((resolve,reject)=>{
+    const client=require('node:https')
+    const req=client.get(u,{agent:false, rejectUnauthorized:true,signal:AbortSignal.timeout(18000),
+      headers:wms?{'User-Agent':'wmsxwd123 clash.meta/1.0',wmsxwd1:'2.0.0',Accept:'*/*'}:{'User-Agent':'clash.meta/1.19.33',Accept:'*/*'}},res=>{
+      if(res.statusCode!==200){res.destroy();reject(Object.assign(new Error('HTTP '+res.statusCode),{safe:true}));return}
+      const chunks=[]
+      let length=0
+      res.on('data',b=>{length+=b.length;if(length>limit)res.destroy(new Error('size'));else chunks.push(b)})
+      res.on('error',reject)
+      res.on('end',()=>resolve(Buffer.concat(chunks).toString('utf8')))
+    })
+    req.on('error',reject)
+  })
+}
+async function main(){
+  const mode=process.argv[2]
+  const input=fs.readFileSync(0,'utf8').replace(/^\uFEFF/,'').trim()
+  check(Buffer.byteLength(input)<=limit,'文件过大')
+  const fresh=!fs.existsSync(file)
+  check(!(fresh && mode==='exit'),'请先导入节点')
+  const c=readYaml(fs.readFileSync(fresh?template:file,'utf8'))
+  if(fresh){c.secret=require('node:crypto').randomBytes(32).toString('hex');c.proxies=[]}
+  if(mode==='exit')setExit(c,JSON.parse(input))
+  else {
+    check(['file','https'].includes(mode),'请使用导入脚本')
+    const wms=process.argv[3]==='wms'
+    const info=importNodes(mode==='file'?input:await download(input,wms),c,wms)
+    console.log('可用节点',info.nodes,'  客户端',info.client,'  地址映射',info.mapped,'  跳过未映射专用节点',info.skipped,'  未校验证书',info.unverified)
+    if(wms && !info.client) console.log('此订阅没有可用的客户端专用节点，请核对订阅类型。')
+  }
+  save(c)
+  console.log('配置已通过官方内核校验并保存。重启独立版后生效。')
+}
+if(require.main===module)main().catch(e=>{
+  console.error(e.safe?e.message:'导入失败，原配置已保留。')
+  process.exitCode=1
+})
+module.exports={importNodes,setExit}

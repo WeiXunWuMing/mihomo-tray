@@ -1,0 +1,150 @@
+// Local integration test. Only fake proxies and an isolated cache are passed to Mihomo.
+const assert = require('node:assert/strict')
+const fs = require('node:fs'), path = require('node:path'), http = require('node:http')
+const net = require('node:net'), { spawn } = require('node:child_process')
+const { once } = require('node:events'), { setTimeout: wait } = require('node:timers/promises')
+const yaml = require('yaml')
+const root = path.dirname(__dirname), host = '127.0.0.1'
+const key = require('node:crypto').randomBytes(32).toString('hex')
+const read = name => fs.readFileSync(path.join(root, name))
+const listen = async s => { s.listen(0, host); await once(s, 'listening'); return s.address().port }
+const free = async () => { const s = net.createServer(); const p = await listen(s); s.close(); return p }
+
+async function test() {
+  const privateFile=path.join(root,'private','config.yaml')
+  const c = yaml.parse(read(fs.existsSync(privateFile)?'private/config.yaml':'tools/template.yaml').toString(), { logLevel: 'silent' })
+  if(!c.secret)c.secret=key
+  assert.equal(c['external-controller'],host + ':19091')
+  assert.equal(c['mixed-port'],17901)
+  assert.equal(c['allow-lan'],false)
+  assert.equal(c.tun.enable || c.dns.enable || c.tun['auto-route'],false)
+  assert.ok(/^[0-9a-f]{64}$/.test(c.secret))
+  const names = c['proxy-groups'].map(g => g.name)
+  const [vpn, first, ai, download] = names
+  const group = name => c['proxy-groups'].find(g => g.name === name)
+  const vpns = group(vpn).proxies
+  const clientGroup = group('🔒 WMSXWD 客户端')
+  if(clientGroup && vpns.length) assert.equal(vpns[0],clientGroup.name)
+  if((c.proxies||[]).length) assert.ok(vpns.slice(clientGroup?1:0).every(n=>c.proxies.some(p=>p.name===n && !p['dialer-proxy'] && !['direct','reject'].includes(p.type))))
+  for(const p of (c.proxies||[]).filter(p=>p['dialer-proxy'])) assert.equal(p['dialer-proxy'], first)
+  for(const g of [first, download]) assert.ok(group(g).proxies.every(n=>n===vpn || vpns.includes(n)))
+  assert.ok(!JSON.stringify(c).includes('127.0.0.1:789'))
+  assert.ok(Object.values(c['rule-providers']).every(p=>p.type==='file'))
+  const ruleIndex=name=>c.rules.findIndex(r=>r.startsWith(name))
+  const d=ruleIndex('RULE-SET,download,'), de=ruleIndex('RULE-SET,download-extra,'), gd=ruleIndex('RULE-SET,game-download,'), aiRule=ruleIndex('DOMAIN-SUFFIX,openai.com,')
+  assert.ok(d>=0 && de>d && gd>de && aiRule>gd)
+  for(const i of [d,de,gd]) { assert.equal(c.rules[i].split(',').at(-1),download); assert.equal(c.rules[i+1].split(',').at(-1),'REJECT') }
+  const {importNodes,setExit}=require('./import.cjs')
+  const fixture=structuredClone(c)
+  fixture.proxies=[]
+  const fake05={type:'anytls',name:'美国05-客户端',port:443,server:'192.0.2.8',password:'mock'}
+  const fixtureNode={...fake05,name:'新加坡01-客户端',server:'mapping.example.org'}
+  const sub=(nodes,hosts={})=>JSON.stringify({proxies:nodes,hosts,tun:{enable:true},'mixed-port':7890,rules:['MATCH,DIRECT']})
+  assert.equal(importNodes(sub([{...fake05,name:'普通节点'}]),fixture).nodes,1)
+  const noUs=structuredClone(c); noUs.proxies=[]
+  const onlyClient={...fake05,name:'日本01-客户端'}
+  assert.equal(importNodes(sub([onlyClient]),noUs,true).preferred,onlyClient.name)
+  assert.equal(importNodes(sub([fake05,fixtureNode]),fixture,true).skipped,1)
+  assert.throws(()=>importNodes(sub([{...fake05,'dialer-proxy':'DIRECT'}]),fixture))
+  assert.throws(()=>importNodes(sub([{...fake05,server:'127.0.0.1'}]),fixture))
+  assert.equal(importNodes(sub([fixtureNode,fake05],{'mapping.example.org':'192.0.2.1'}),fixture,true).mapped,1)
+  assert.ok(fixture['proxy-groups'].find(g=>g.name==='🔒 WMSXWD 客户端').proxies.includes(fake05.name))
+  assert.equal(fixture.tun.enable,false)
+  assert.deepEqual(fixture.rules,c.rules)
+  fixture['proxy-groups'][2].proxies=[vpn]
+  const land={type:'http',server:'192.0.2.88',port:8080,username:'',password:''}
+  setExit(fixture,{...land,name:'住宅'})
+  setExit(fixture,{...land,name:'ISP'})
+  assert.equal(fixture['proxy-groups'][2].proxies[0],'住宅')
+  setExit(fixture,{name:'住宅',type:'remove'})
+  assert.equal(fixture['proxy-groups'][2].proxies[0],'ISP')
+  assert.ok(!fixture['proxy-groups'].some(g=>g.proxies.includes('住宅')))
+  const seen = [], vpnMock = http.createServer()
+  let blocked = false
+  vpnMock.on('connect',(req, sock) => {
+    sock.on('error',()=>{})
+    seen.push(req.url)
+    if (req.url !== '192.0.2.1:1080') {
+      sock.once('data',()=>sock.end('VPN'))
+      return sock.write('HTTP/1.1 200 OK\r\n\r\n')
+    }
+    if (blocked) return sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+    sock.write('HTTP/1.1 200 OK\r\n\r\n')
+    sock.once('data', () => {
+      sock.write(Buffer.from([5,0]))
+      sock.once('data', b => {
+        if (b[0]!==5 || b[3]!==3) return sock.destroy()
+        seen.push(b.subarray(5,5+b[4]).toString()+':'+b.readUInt16BE(5+b[4]))
+        sock.once('data',()=>sock.end('ISP'))
+        sock.write(Buffer.from([5,0,0,1,127,0,0,1,1,1]))
+      })
+    })
+  })
+  const sandbox = fs.mkdtempSync(path.join(root,'check-'))
+  let core
+  try {
+    const port = await listen(vpnMock), api = await free(), mixed = await free()
+    const base = 'http://'+host+':'+api
+    const fake = {name:'mock-vpn',type:'http',server:host,port}
+    c.proxies = [fake, {name:'ISP',type:'socks5',server:'192.0.2.1',port:1080,'dialer-proxy':first}]
+    group(vpn).proxies = [fake.name]
+    if(group('🔒 WMSXWD 客户端')) group('🔒 WMSXWD 客户端').proxies = [fake.name]
+    for(const n of [first,download]) group(n).proxies = [vpn,fake.name]
+    group(ai).proxies=['ISP',vpn]
+    for(const g of c['proxy-groups'].slice(4)) if(g.proxies.includes(ai)) g.proxies=[ai,vpn,'ISP']
+    for(const f of ['rules','geosite.dat','geoip.metadb']) fs.cpSync(path.join(root,f),path.join(sandbox,f),{recursive:true})
+    fs.mkdirSync(path.join(sandbox,'zashboard'))
+    fs.cpSync(path.join(root,'zashboard','dist'),path.join(sandbox,'zashboard','dist'),{recursive:true})
+    const cfg = {mode:'rule','allow-lan':false,'bind-address':host,'mixed-port':mixed,
+      'external-controller':host+':'+api, 'external-ui':c['external-ui'],secret:key,
+      'geo-auto-update':false, profile:{'store-selected':false}, proxies:c.proxies,
+      'proxy-groups':c['proxy-groups'],'rule-providers':c['rule-providers'],rules:c.rules.map(r=>r==='GEOIP,CN,DIRECT'?r+',no-resolve':r),hosts:{'chatgpt.com.example.org':'192.0.2.2'}}
+    core=spawn(path.join(root,'mihomo.exe'),['-d',sandbox,'-f','-'],{windowsHide:true,stdio:['pipe','ignore','ignore']})
+    core.stdin.end(JSON.stringify(cfg))
+    const request = (url, options={})=>fetch(base+url,{headers:{Authorization:'Bearer '+key},signal:AbortSignal.timeout(2000),...options})
+    for(let i=0;i<80;i++){
+      assert.equal(core.exitCode,null)
+      if(await request('/version').then(r=>r.ok).catch(()=>false))break
+      await wait(80)
+    }
+    assert.equal((await request('/proxies',{headers:{}})).status,401)
+    const ui=await (await request('/ui/',{headers:{}})).text()
+    assert.ok(ui.includes('zashboard') && !ui.includes('panel-profile'))
+    for (const [,asset] of ui.matchAll(/(?:href|src)="\.\/(assets\/[^"]+)"/g)) assert.equal((await request('/ui/'+asset)).status,200)
+    const {providers} = await (await request('/providers/rules')).json()
+    for(const id of Object.keys(c['rule-providers']))assert.ok(providers[id].ruleCount>0)
+    const choose=async (name,target)=>assert.equal((await request('/proxies/'+encodeURIComponent(name),{method:'PUT',body:JSON.stringify({name:target})})).status,204)
+    async function probe(domain,expected) {
+      seen.length=0
+      const s=net.connect(mixed,host)
+      s.setTimeout(6000,()=>s.destroy(new Error('timeout')))
+      s.write('CONNECT '+domain+':443 HTTP/1.1\r\nHost: '+domain+':443\r\n\r\n')
+      let data='', sent=false
+      try {for await (const b of s) {data+=b.toString();if(!sent && data.includes('\r\n\r\n')){sent=true;s.write('ping')}if(data.endsWith('ISP')||data.endsWith('VPN'))break}}
+      catch(e){if(expected!=='blocked' || e.code!=='ECONNRESET')throw e}
+      const target=(cfg.hosts[domain]||domain)+':443'
+      if (expected!=='blocked' && !data.endsWith(expected))console.log('Unexpected mock response',domain,seen,data.length)
+      if(expected==='blocked'){
+        assert.ok(!/VPN|ISP/.test(data) && seen.length && seen.every(d=>d==='192.0.2.1:1080'))
+      } else {
+        assert.ok(data.endsWith(expected),domain+' did not reach '+expected)
+        assert.deepEqual(seen,expected==='ISP'?['192.0.2.1:1080',target]:[target])
+      }
+    }
+    for(const domain of ['chatgpt.com','api.openai.com','claude.ai','gemini.google.com','chatgpt.com.example.org'])await probe(domain,domain.endsWith('.org')?'VPN':'ISP')
+    for(const domain of ['downloads.chatgpt.com','desktop-release.openai.com','downloads.claude.ai','cdn.hf.co','cdn.ea.com','ftp.us.debian.org'])await probe(domain,'VPN')
+    await choose('OpenAI / ChatGPT',vpn)
+    await probe('chatgpt.com','VPN')
+    await probe('gemini.google.com','ISP')
+    await choose('OpenAI / ChatGPT',ai)
+    blocked=true
+    await probe('chatgpt.com','blocked')
+    await probe('downloads.chatgpt.com','VPN')
+    console.log('PASS: import, egress settings, dashboard, auth, three rule sets, AI, downloads, service selection and ISP outage')
+  } finally {
+    if(core && core.exitCode===null && !core.signalCode){const done=once(core,'close');core.kill();await done}
+    vpnMock.close()
+    if(path.dirname(sandbox)===root && /^check-[a-zA-Z0-9_-]{6}$/.test(path.basename(sandbox)))fs.rmSync(sandbox,{recursive:true})
+  }
+}
+test().catch(e=>{console.error(e.name,e.code,e.stack?.split('\n').filter(x=>x.includes('check.cjs:')).slice(0,2), e.code==='ERR_ASSERTION'?e.message.slice(0,120):'');process.exitCode=1})

@@ -1,0 +1,462 @@
+# 仅供导入器使用。首次导入后，个人配置和随机密钥将保存在 private 目录。
+mixed-port: 17901
+allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+log-level: warning
+find-process-mode: off
+external-controller: 127.0.0.1:19091
+external-ui: zashboard/dist
+external-ui-url: ""
+external-controller-cors:
+  allow-origins:
+    - http://127.0.0.1:19091
+  allow-private-network: false
+profile:
+  store-selected: true
+geo-auto-update: false
+tun:
+  enable: false
+  auto-route: false
+  auto-detect-interface: false
+dns:
+  enable: false
+proxy-groups:
+  - name: 🚀 节点选择
+    type: select
+    proxies: []
+  - name: 🔗 AI 前置
+    type: select
+    proxies:
+      - 🚀 节点选择
+  - name: 🤖 AI 链路
+    type: select
+    proxies:
+      - 🚀 节点选择
+  - name: 📥 下载节点
+    type: select
+    proxies:
+      - 🚀 节点选择
+  - name: 🔒 WMSXWD 客户端
+    type: select
+    proxies: []
+  - name: OpenAI / ChatGPT
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Anthropic / Claude
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Google Gemini / AI Studio
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Microsoft Copilot
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Perplexity
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: xAI / Grok
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Mistral / Le Chat
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Hugging Face
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Midjourney
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: GitHub Copilot
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Cursor
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Poe
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Character.AI
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: You.com
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Ideogram
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: ElevenLabs
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Suno
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Runway
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Groq
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Windsurf
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: JetBrains AI
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+  - name: Google 搜索与登录
+    type: select
+    proxies:
+      - 🤖 AI 链路
+      - 🚀 节点选择
+rule-providers:
+  download:
+    type: file
+    format: text
+    behavior: domain
+    path: ./rules/domainset-download.txt
+  download-extra:
+    type: file
+    format: text
+    behavior: classical
+    path: ./rules/non_ip-download.txt
+  game-download:
+    type: file
+    format: text
+    behavior: domain
+    path: ./rules/domainset-game-download.txt
+rules:
+  - DOMAIN-SUFFIX,download.openai.com,📥 下载节点
+  - DOMAIN-SUFFIX,download.openai.com,REJECT
+  - DOMAIN-SUFFIX,downloads.openai.com,📥 下载节点
+  - DOMAIN-SUFFIX,downloads.openai.com,REJECT
+  - DOMAIN-SUFFIX,desktop-release.openai.com,📥 下载节点
+  - DOMAIN-SUFFIX,desktop-release.openai.com,REJECT
+  - DOMAIN-SUFFIX,download.chatgpt.com,📥 下载节点
+  - DOMAIN-SUFFIX,download.chatgpt.com,REJECT
+  - DOMAIN-SUFFIX,downloads.chatgpt.com,📥 下载节点
+  - DOMAIN-SUFFIX,downloads.chatgpt.com,REJECT
+  - DOMAIN-SUFFIX,downloads.claude.ai,📥 下载节点
+  - DOMAIN-SUFFIX,downloads.claude.ai,REJECT
+  - DOMAIN-SUFFIX,downloads.claude.com,📥 下载节点
+  - DOMAIN-SUFFIX,downloads.claude.com,REJECT
+  - DOMAIN-SUFFIX,download.claude.ai,📥 下载节点
+  - DOMAIN-SUFFIX,download.claude.ai,REJECT
+  - DOMAIN-SUFFIX,download.cursor.com,📥 下载节点
+  - DOMAIN-SUFFIX,download.cursor.com,REJECT
+  - DOMAIN-SUFFIX,downloads.cursor.com,📥 下载节点
+  - DOMAIN-SUFFIX,downloads.cursor.com,REJECT
+  - DOMAIN-SUFFIX,download.cursor.sh,📥 下载节点
+  - DOMAIN-SUFFIX,download.cursor.sh,REJECT
+  - DOMAIN-SUFFIX,downloads.cursor.sh,📥 下载节点
+  - DOMAIN-SUFFIX,downloads.cursor.sh,REJECT
+  - DOMAIN-SUFFIX,download.windsurf.com,📥 下载节点
+  - DOMAIN-SUFFIX,download.windsurf.com,REJECT
+  - DOMAIN-SUFFIX,downloads.windsurf.com,📥 下载节点
+  - DOMAIN-SUFFIX,downloads.windsurf.com,REJECT
+  - DOMAIN-SUFFIX,cdn-lfs.huggingface.co,📥 下载节点
+  - DOMAIN-SUFFIX,cdn-lfs.huggingface.co,REJECT
+  - DOMAIN-SUFFIX,cdn-lfs.hf.co,📥 下载节点
+  - DOMAIN-SUFFIX,cdn-lfs.hf.co,REJECT
+  - DOMAIN-SUFFIX,cdn-lfs-us-1.hf.co,📥 下载节点
+  - DOMAIN-SUFFIX,cdn-lfs-us-1.hf.co,REJECT
+  - DOMAIN-SUFFIX,cdn-lfs-eu-1.hf.co,📥 下载节点
+  - DOMAIN-SUFFIX,cdn-lfs-eu-1.hf.co,REJECT
+  - DOMAIN-SUFFIX,xethub.hf.co,📥 下载节点
+  - DOMAIN-SUFFIX,xethub.hf.co,REJECT
+  - DOMAIN-SUFFIX,releases.claude.com,📥 下载节点
+  - DOMAIN-SUFFIX,releases.claude.com,REJECT
+  - DOMAIN-SUFFIX,cursor-cdn.com,📥 下载节点
+  - DOMAIN-SUFFIX,cursor-cdn.com,REJECT
+  - DOMAIN-SUFFIX,cdn.midjourney.com,📥 下载节点
+  - DOMAIN-SUFFIX,cdn.midjourney.com,REJECT
+  - DOMAIN-SUFFIX,cdn.openai.com,📥 下载节点
+  - DOMAIN-SUFFIX,cdn.openai.com,REJECT
+  - DOMAIN-SUFFIX,videos.openai.com,📥 下载节点
+  - DOMAIN-SUFFIX,videos.openai.com,REJECT
+  - DOMAIN-SUFFIX,assets.grok.com,📥 下载节点
+  - DOMAIN-SUFFIX,assets.grok.com,REJECT
+  - DOMAIN-SUFFIX,poecdn.net,📥 下载节点
+  - DOMAIN-SUFFIX,poecdn.net,REJECT
+  - DOMAIN-SUFFIX,cdn.hf.co,📥 下载节点
+  - DOMAIN-SUFFIX,cdn.hf.co,REJECT
+  - DOMAIN-SUFFIX,dl.google.com,📥 下载节点
+  - DOMAIN-SUFFIX,dl.google.com,REJECT
+  - DOMAIN-SUFFIX,dl.l.google.com,📥 下载节点
+  - DOMAIN-SUFFIX,dl.l.google.com,REJECT
+  - RULE-SET,download,📥 下载节点
+  - RULE-SET,download,REJECT
+  - RULE-SET,download-extra,📥 下载节点
+  - RULE-SET,download-extra,REJECT
+  - RULE-SET,game-download,📥 下载节点
+  - RULE-SET,game-download,REJECT
+  - DOMAIN-SUFFIX,openai.com,OpenAI / ChatGPT
+  - DOMAIN-SUFFIX,openai.com,REJECT
+  - DOMAIN-SUFFIX,chatgpt.com,OpenAI / ChatGPT
+  - DOMAIN-SUFFIX,chatgpt.com,REJECT
+  - DOMAIN-SUFFIX,oaiusercontent.com,OpenAI / ChatGPT
+  - DOMAIN-SUFFIX,oaiusercontent.com,REJECT
+  - DOMAIN-SUFFIX,oaistatic.com,OpenAI / ChatGPT
+  - DOMAIN-SUFFIX,oaistatic.com,REJECT
+  - DOMAIN-SUFFIX,oaistatsig.com,OpenAI / ChatGPT
+  - DOMAIN-SUFFIX,oaistatsig.com,REJECT
+  - DOMAIN-SUFFIX,sora.com,OpenAI / ChatGPT
+  - DOMAIN-SUFFIX,sora.com,REJECT
+  - DOMAIN-SUFFIX,chat.com,OpenAI / ChatGPT
+  - DOMAIN-SUFFIX,chat.com,REJECT
+  - DOMAIN-SUFFIX,searchgpt.com,OpenAI / ChatGPT
+  - DOMAIN-SUFFIX,searchgpt.com,REJECT
+  - DOMAIN-SUFFIX,cdn.openaimerge.com,OpenAI / ChatGPT
+  - DOMAIN-SUFFIX,cdn.openaimerge.com,REJECT
+  - DOMAIN-SUFFIX,chatgpt.livekit.cloud,OpenAI / ChatGPT
+  - DOMAIN-SUFFIX,chatgpt.livekit.cloud,REJECT
+  - DOMAIN-SUFFIX,openai.com.cdn.cloudflare.net,OpenAI / ChatGPT
+  - DOMAIN-SUFFIX,openai.com.cdn.cloudflare.net,REJECT
+  - DOMAIN-SUFFIX,anthropic.com,Anthropic / Claude
+  - DOMAIN-SUFFIX,anthropic.com,REJECT
+  - DOMAIN-SUFFIX,claude.ai,Anthropic / Claude
+  - DOMAIN-SUFFIX,claude.ai,REJECT
+  - DOMAIN-SUFFIX,claude.com,Anthropic / Claude
+  - DOMAIN-SUFFIX,claude.com,REJECT
+  - DOMAIN-SUFFIX,claudeusercontent.com,Anthropic / Claude
+  - DOMAIN-SUFFIX,claudeusercontent.com,REJECT
+  - DOMAIN-SUFFIX,claudeassets.com,Anthropic / Claude
+  - DOMAIN-SUFFIX,claudeassets.com,REJECT
+  - DOMAIN-SUFFIX,claude.app,Anthropic / Claude
+  - DOMAIN-SUFFIX,claude.app,REJECT
+  - DOMAIN-SUFFIX,claude.dev,Anthropic / Claude
+  - DOMAIN-SUFFIX,claude.dev,REJECT
+  - DOMAIN-SUFFIX,claude.site,Anthropic / Claude
+  - DOMAIN-SUFFIX,claude.site,REJECT
+  - DOMAIN-SUFFIX,claude.new,Anthropic / Claude
+  - DOMAIN-SUFFIX,claude.new,REJECT
+  - DOMAIN-SUFFIX,claudemcpcontent.com,Anthropic / Claude
+  - DOMAIN-SUFFIX,claudemcpcontent.com,REJECT
+  - DOMAIN-SUFFIX,claudemcpclient.com,Anthropic / Claude
+  - DOMAIN-SUFFIX,claudemcpclient.com,REJECT
+  - DOMAIN-SUFFIX,gemini.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,gemini.google.com,REJECT
+  - DOMAIN-SUFFIX,aistudio.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,aistudio.google.com,REJECT
+  - DOMAIN-SUFFIX,generativelanguage.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,generativelanguage.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,ai.google.dev,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,ai.google.dev,REJECT
+  - DOMAIN-SUFFIX,gemini.google,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,gemini.google,REJECT
+  - DOMAIN-SUFFIX,gemini.gstatic.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,gemini.gstatic.com,REJECT
+  - DOMAIN-SUFFIX,geminiweb-pa.clients6.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,geminiweb-pa.clients6.google.com,REJECT
+  - DOMAIN-SUFFIX,geminiweb-pa.clients.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,geminiweb-pa.clients.google.com,REJECT
+  - DOMAIN-SUFFIX,alkalicore-pa.clients.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,alkalicore-pa.clients.google.com,REJECT
+  - DOMAIN-SUFFIX,alkalicore-pa.clients6.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,alkalicore-pa.clients6.google.com,REJECT
+  - DOMAIN-SUFFIX,alkalimakersuite-pa.clients.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,alkalimakersuite-pa.clients.google.com,REJECT
+  - DOMAIN-SUFFIX,alkalimakersuite-pa.clients6.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,alkalimakersuite-pa.clients6.google.com,REJECT
+  - DOMAIN-SUFFIX,webchannel-alkalimakersuite-pa.clients.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,webchannel-alkalimakersuite-pa.clients.google.com,REJECT
+  - DOMAIN-SUFFIX,webchannel-alkalimakersuite-pa.clients6.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,webchannel-alkalimakersuite-pa.clients6.google.com,REJECT
+  - DOMAIN-SUFFIX,appsgenaiserver-pa.clients.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,appsgenaiserver-pa.clients.google.com,REJECT
+  - DOMAIN-SUFFIX,appsgenaiserver-pa.clients6.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,appsgenaiserver-pa.clients6.google.com,REJECT
+  - DOMAIN-SUFFIX,appsgenaiserver-pa.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,appsgenaiserver-pa.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,generativeai.google,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,generativeai.google,REJECT
+  - DOMAIN-SUFFIX,makersuite.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,makersuite.google.com,REJECT
+  - DOMAIN-SUFFIX,ai.studio,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,ai.studio,REJECT
+  - DOMAIN-SUFFIX,cloudaicompanion.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,cloudaicompanion.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,cloudcode-pa.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,cloudcode-pa.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,notebooklm.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,notebooklm.google.com,REJECT
+  - DOMAIN-SUFFIX,notebooklm.google,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,notebooklm.google,REJECT
+  - DOMAIN-SUFFIX,notebooklm.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,notebooklm.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,notebooklm-pa.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,notebooklm-pa.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,labstailwind.pa.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,labstailwind.pa.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,antigravity.google,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,antigravity.google,REJECT
+  - DOMAIN-SUFFIX,antigravity.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,antigravity.google.com,REJECT
+  - DOMAIN-SUFFIX,antigravity.static.usercontent.goog,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,antigravity.static.usercontent.goog,REJECT
+  - DOMAIN-SUFFIX,antigravity-pa.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,antigravity-pa.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,antigravity.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,antigravity.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,aisandbox-pa.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,aisandbox-pa.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,labs.google,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,labs.google,REJECT
+  - DOMAIN-SUFFIX,labs.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,labs.google.com,REJECT
+  - DOMAIN-SUFFIX,flow.google,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,flow.google,REJECT
+  - DOMAIN-SUFFIX,flow.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,flow.google.com,REJECT
+  - DOMAIN-SUFFIX,deepmind.google,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,deepmind.google,REJECT
+  - DOMAIN-SUFFIX,deepmind.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,deepmind.com,REJECT
+  - DOMAIN-SUFFIX,aicode.googleapis.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,aicode.googleapis.com,REJECT
+  - DOMAIN-SUFFIX,jules.google.com,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,jules.google.com,REJECT
+  - DOMAIN-SUFFIX,jules.google,Google Gemini / AI Studio
+  - DOMAIN-SUFFIX,jules.google,REJECT
+  - DOMAIN-SUFFIX,copilot.microsoft.com,Microsoft Copilot
+  - DOMAIN-SUFFIX,copilot.microsoft.com,REJECT
+  - DOMAIN-SUFFIX,copilot.cloud.microsoft,Microsoft Copilot
+  - DOMAIN-SUFFIX,copilot.cloud.microsoft,REJECT
+  - DOMAIN-SUFFIX,perplexity.ai,Perplexity
+  - DOMAIN-SUFFIX,perplexity.ai,REJECT
+  - DOMAIN-SUFFIX,perplexity.com,Perplexity
+  - DOMAIN-SUFFIX,perplexity.com,REJECT
+  - DOMAIN-SUFFIX,pplx.ai,Perplexity
+  - DOMAIN-SUFFIX,pplx.ai,REJECT
+  - DOMAIN-SUFFIX,x.ai,xAI / Grok
+  - DOMAIN-SUFFIX,x.ai,REJECT
+  - DOMAIN-SUFFIX,grok.com,xAI / Grok
+  - DOMAIN-SUFFIX,grok.com,REJECT
+  - DOMAIN-SUFFIX,grok.x.com,xAI / Grok
+  - DOMAIN-SUFFIX,grok.x.com,REJECT
+  - DOMAIN-SUFFIX,mistral.ai,Mistral / Le Chat
+  - DOMAIN-SUFFIX,mistral.ai,REJECT
+  - DOMAIN-SUFFIX,huggingface.co,Hugging Face
+  - DOMAIN-SUFFIX,huggingface.co,REJECT
+  - DOMAIN-SUFFIX,hf.co,Hugging Face
+  - DOMAIN-SUFFIX,hf.co,REJECT
+  - DOMAIN-SUFFIX,midjourney.com,Midjourney
+  - DOMAIN-SUFFIX,midjourney.com,REJECT
+  - DOMAIN-SUFFIX,githubcopilot.com,GitHub Copilot
+  - DOMAIN-SUFFIX,githubcopilot.com,REJECT
+  - DOMAIN-SUFFIX,copilot-proxy.githubusercontent.com,GitHub Copilot
+  - DOMAIN-SUFFIX,copilot-proxy.githubusercontent.com,REJECT
+  - DOMAIN-SUFFIX,copilot-api.github.com,GitHub Copilot
+  - DOMAIN-SUFFIX,copilot-api.github.com,REJECT
+  - DOMAIN-SUFFIX,copilot-workspace.githubnext.com,GitHub Copilot
+  - DOMAIN-SUFFIX,copilot-workspace.githubnext.com,REJECT
+  - DOMAIN-SUFFIX,production-copilot-host-westus.webpubsub.azure.com,GitHub Copilot
+  - DOMAIN-SUFFIX,production-copilot-host-westus.webpubsub.azure.com,REJECT
+  - DOMAIN-SUFFIX,cursor.com,Cursor
+  - DOMAIN-SUFFIX,cursor.com,REJECT
+  - DOMAIN-SUFFIX,cursor.sh,Cursor
+  - DOMAIN-SUFFIX,cursor.sh,REJECT
+  - DOMAIN-SUFFIX,cursorapi.com,Cursor
+  - DOMAIN-SUFFIX,cursorapi.com,REJECT
+  - DOMAIN-SUFFIX,cursorvm.com,Cursor
+  - DOMAIN-SUFFIX,cursorvm.com,REJECT
+  - DOMAIN-SUFFIX,cursor-cdn.com,Cursor
+  - DOMAIN-SUFFIX,cursor-cdn.com,REJECT
+  - DOMAIN-SUFFIX,poe.com,Poe
+  - DOMAIN-SUFFIX,poe.com,REJECT
+  - DOMAIN-SUFFIX,character.ai,Character.AI
+  - DOMAIN-SUFFIX,character.ai,REJECT
+  - DOMAIN-SUFFIX,you.com,You.com
+  - DOMAIN-SUFFIX,you.com,REJECT
+  - DOMAIN-SUFFIX,ideogram.ai,Ideogram
+  - DOMAIN-SUFFIX,ideogram.ai,REJECT
+  - DOMAIN-SUFFIX,elevenlabs.io,ElevenLabs
+  - DOMAIN-SUFFIX,elevenlabs.io,REJECT
+  - DOMAIN-SUFFIX,elevenlabs.com,ElevenLabs
+  - DOMAIN-SUFFIX,elevenlabs.com,REJECT
+  - DOMAIN-SUFFIX,elevenlabsusercontent.com,ElevenLabs
+  - DOMAIN-SUFFIX,elevenlabsusercontent.com,REJECT
+  - DOMAIN-SUFFIX,suno.com,Suno
+  - DOMAIN-SUFFIX,suno.com,REJECT
+  - DOMAIN-SUFFIX,suno.ai,Suno
+  - DOMAIN-SUFFIX,suno.ai,REJECT
+  - DOMAIN-SUFFIX,runwayml.com,Runway
+  - DOMAIN-SUFFIX,runwayml.com,REJECT
+  - DOMAIN-SUFFIX,groq.com,Groq
+  - DOMAIN-SUFFIX,groq.com,REJECT
+  - DOMAIN-SUFFIX,windsurf.com,Windsurf
+  - DOMAIN-SUFFIX,windsurf.com,REJECT
+  - DOMAIN-SUFFIX,codeium.com,Windsurf
+  - DOMAIN-SUFFIX,codeium.com,REJECT
+  - DOMAIN-SUFFIX,jetbrains.ai,JetBrains AI
+  - DOMAIN-SUFFIX,jetbrains.ai,REJECT
+  - DOMAIN-SUFFIX,grazie.ai,JetBrains AI
+  - DOMAIN-SUFFIX,grazie.ai,REJECT
+  - DOMAIN-SUFFIX,grazie.aws.intellij.net,JetBrains AI
+  - DOMAIN-SUFFIX,grazie.aws.intellij.net,REJECT
+  - DOMAIN,google.com,Google 搜索与登录
+  - DOMAIN,google.com,REJECT
+  - DOMAIN,www.google.com,Google 搜索与登录
+  - DOMAIN,www.google.com,REJECT
+  - DOMAIN,accounts.google.com,Google 搜索与登录
+  - DOMAIN,accounts.google.com,REJECT
+  - DOMAIN,oauth2.googleapis.com,Google 搜索与登录
+  - DOMAIN,oauth2.googleapis.com,REJECT
+  - GEOSITE,category-ai-!cn,🤖 AI 链路
+  - GEOSITE,category-ai-!cn,REJECT
+  - DOMAIN-SUFFIX,localhost,DIRECT
+  - DOMAIN-SUFFIX,local,DIRECT
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - IP-CIDR6,fc00::/7,DIRECT,no-resolve
+  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - MATCH,🚀 节点选择
+  - MATCH,REJECT
