@@ -178,7 +178,12 @@ function setAutostart(enabled, settings) {
 
 async function startEngine() {
   if (!fs.existsSync(configFile)) throw new Error('请先导入订阅')
-  if (await controllerAlive()) return false
+  if (await controllerAlive()) {
+    const settings = loadSettings()
+    if (settings.systemProxyEnabled) { setSystemProxy(true, settings); saveSettings(settings) }
+    if (settings.statsEnabled) startStats()
+    return false
+  }
   if (engine && !engine.killed) return true
   engine = spawn(mihomo, ['-d', root, '-f', configFile], { cwd: root, windowsHide: true, stdio: 'ignore' })
   engine.on('exit', () => {
@@ -186,7 +191,15 @@ async function startEngine() {
     const settings = loadSettings()
     if (settings.systemProxyEnabled) { try { setSystemProxy(false, settings); saveSettings(settings) } catch {} }
   })
-  for (let i = 0; i < 15; i++) { if (await controllerAlive()) return true; await new Promise(resolve => setTimeout(resolve, 300)) }
+  for (let i = 0; i < 15; i++) {
+    if (await controllerAlive()) {
+      const settings = loadSettings()
+      if (settings.systemProxyEnabled) { setSystemProxy(true, settings); saveSettings(settings) }
+      if (settings.statsEnabled) startStats()
+      return true
+    }
+    await new Promise(resolve => setTimeout(resolve, 300))
+  }
   throw new Error('代理服务启动失败，请检查配置文件')
 }
 
@@ -246,7 +259,7 @@ ensurePrivate()
 const server = http.createServer((request, response) => handle(request, response))
 server.listen(port, '127.0.0.1', () => console.log(`Mihomo control bridge listening on 127.0.0.1:${port}`))
 const saved = loadSettings()
-if (saved.statsEnabled) { try { startStats() } catch {} }
+if (saved.statsEnabled) controllerAlive().then(alive => { if (alive) startStats() }).catch(() => {})
 function cleanup() { const settings = loadSettings(); if (settings.systemProxyEnabled) { try { setSystemProxy(false, settings); saveSettings(settings) } catch {} }; stopStats(); if (engine) engine.kill(); server.close() }
 process.on('SIGINT', () => { cleanup(); process.exit(0) })
 process.on('SIGTERM', () => { cleanup(); process.exit(0) })
