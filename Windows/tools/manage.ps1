@@ -14,13 +14,12 @@ function Protect-ConfigFolder {
     if(!(Test-Path -LiteralPath $private)){New-Item -ItemType Directory -Path $private | Out-Null}
     if ((Get-Item -LiteralPath $private -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {throw '私人目录不能是链接。'}
     $me=[Security.Principal.WindowsIdentity]::GetCurrent().User
-    $sys=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
-    $acl=[Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetAccessRuleProtection($true,$false)
-    foreach($id in @($me,$sys)){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))}
-    Set-Acl -LiteralPath $private -AclObject $acl
+    $userRule="*$($me.Value):(OI)(CI)F"
+    & icacls.exe $private /inheritance:r /grant:r $userRule '*S-1-5-18:(OI)(CI)F' | Out-Null
+    if($LASTEXITCODE){throw '无法保护私人目录，请将程序解压到本机 NTFS 文件夹后重试。'}
     $actual=Get-Acl -LiteralPath $private
-    if(!$actual.AreAccessRulesProtected -or @($actual.Access).Count -ne 2){throw '请在自己的 NTFS 本地文件夹中使用。'}
+    $ids=@($actual.Access | ForEach-Object {$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value})
+    if(!$actual.AreAccessRulesProtected -or $ids.Count -ne 2 -or ($ids -notcontains $me.Value) -or ($ids -notcontains 'S-1-5-18')){throw '请在自己的 NTFS 本地文件夹中使用。'}
 }
 $base='http://127.0.0.1:19091'
 function Get-LabListener {
