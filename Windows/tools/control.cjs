@@ -13,6 +13,7 @@ const root = path.dirname(__dirname)
 const privateDir = path.join(root, 'private')
 const configFile = path.join(privateDir, 'config.yaml')
 const tokenFile = path.join(privateDir, 'control.token')
+const githubTokenFile = path.join(privateDir, 'github.token')
 const settingsFile = path.join(privateDir, 'control-settings.json')
 const reportFile = path.join(root, 'reports', 'traffic-stats.json')
 const importScript = path.join(__dirname, 'import.cjs')
@@ -35,6 +36,18 @@ function ensurePrivate() {
 function token() {
   ensurePrivate()
   return fs.readFileSync(tokenFile, 'utf8').trim()
+}
+
+function githubToken() {
+  try { return fs.readFileSync(githubTokenFile, 'utf8').trim() } catch { return '' }
+}
+
+function saveGithubToken(value) {
+  const next = String(value || '').trim()
+  if (next.length > 256 || /[\r\n]/.test(next)) throw new Error('GitHub Token 格式无效')
+  if (!next) { try { fs.unlinkSync(githubTokenFile) } catch {} }
+  else fs.writeFileSync(githubTokenFile, `${next}\n`, { flag: 'w' })
+  return Boolean(next)
 }
 
 function loadSettings() {
@@ -166,8 +179,10 @@ function fetchRule(address) {
   return new Promise((resolve, reject) => {
     const u = new URL(address)
     if (u.protocol !== 'https:' || u.hostname !== 'raw.githubusercontent.com') return reject(new Error('规则地址不受信任'))
-    const req = require('node:https').get(u, { agent: false, rejectUnauthorized: true, headers: { Accept: 'text/plain' }, signal: AbortSignal.timeout(15000) }, response => {
-      if (response.statusCode !== 200) { response.resume(); reject(new Error(`GitHub 规则返回 HTTP ${response.statusCode}`)); return }
+    const headers = { Accept: 'text/plain', 'User-Agent': 'mihomo-tray-rules' }
+    if (githubToken()) headers.Authorization = `Bearer ${githubToken()}`
+    const req = require('node:https').get(u, { agent: false, rejectUnauthorized: true, headers, signal: AbortSignal.timeout(15000) }, response => {
+      if (response.statusCode !== 200) { response.resume(); reject(new Error(`GitHub 规则返回 HTTP ${response.statusCode}${response.statusCode === 404 ? '。私有仓库请先保存 GitHub Token' : ''}`)); return }
       const chunks = []; let size = 0
       response.on('data', chunk => { size += chunk.length; if (size > 4 * 1024 * 1024) response.destroy(new Error('规则文件超过 4 MiB')); else chunks.push(chunk) })
       response.on('error', reject)
@@ -311,12 +326,14 @@ async function handle(request, response) {
     if (request.method === 'GET' && url.pathname === '/api/config') { sendJson(response, 200, { content: fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : '' }); return }
     if (request.method === 'GET' && url.pathname === '/api/report') { sendJson(response, 200, fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, 'utf8')) : null); return }
     if (request.method === 'GET' && url.pathname === '/api/network') { sendJson(response, 200, readNetwork()); return }
+    if (request.method === 'GET' && url.pathname === '/api/rules/token') { sendJson(response, 200, { configured: Boolean(githubToken()) }); return }
     const body = request.method === 'POST' ? JSON.parse(await readBody(request) || '{}') : null
     if (request.method === 'POST' && url.pathname === '/api/config') { await writeConfig(body.content); sendJson(response, 200, { ok: true }); return }
     if (request.method === 'POST' && url.pathname === '/api/import') { sendJson(response, 200, { ok: true, message: await runImport(body.mode, body.kind, body.data, body.allowHttp === true) }); return }
     if (request.method === 'POST' && url.pathname === '/api/egress/parse') { const { parseEgress } = require(importScript); sendJson(response, 200, { value: parseEgress(body) }); return }
     if (request.method === 'POST' && url.pathname === '/api/egress') { sendJson(response, 200, { ok: true, message: await saveEgress(body) }); return }
     if (request.method === 'POST' && url.pathname === '/api/network') { sendJson(response, 200, { ok: true, network: await saveNetwork(body), state: await state() }); return }
+    if (request.method === 'POST' && url.pathname === '/api/rules/token') { sendJson(response, 200, { ok: true, configured: saveGithubToken(body.token) }); return }
     if (request.method === 'POST' && url.pathname === '/api/rules/update') { sendJson(response, 200, { ok: true, result: await updateRules() }); return }
     if (request.method === 'POST' && url.pathname === '/api/engine') { const ok = body.enabled ? await startEngine() : await stopEngine(); sendJson(response, 200, { ok, state: await state() }); return }
     if (request.method === 'POST' && url.pathname === '/api/setting') {
