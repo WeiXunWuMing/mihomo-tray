@@ -71,13 +71,15 @@ function save(c) {
   try {fs.writeFileSync(temp,next,{flag:'wx'}); fs.renameSync(temp,file)}
   finally {if(fs.existsSync(temp))fs.unlinkSync(temp)}
 }
-function download(address,wms) {
+function download(address,wms,allowHttp=false) {
   const u=new URL(address)
-  check(!u.username&&!u.password&&!u.hash&&u.protocol==='https:','订阅地址不符合要求')
+  check(!u.username&&!u.password&&!u.hash&&(u.protocol==='https:'||(u.protocol==='http:'&&allowHttp)),'订阅地址不符合要求')
   return new Promise((resolve,reject)=>{
-    const client=require('node:https')
-    const req=client.get(u,{agent:false, rejectUnauthorized:true,signal:AbortSignal.timeout(18000),
-      headers:wms?{'User-Agent':'wmsxwd123 clash.meta/1.0',wmsxwd1:'2.0.0',Accept:'*/*'}:{'User-Agent':'clash.meta/1.19.33',Accept:'*/*'}},res=>{
+    const client=require(u.protocol==='https:'?'node:https':'node:http')
+    const options={agent:false,signal:AbortSignal.timeout(18000),
+      headers:wms?{'User-Agent':'wmsxwd123 clash.meta/1.0',wmsxwd1:'2.0.0',Accept:'*/*'}:{'User-Agent':'clash.meta/1.19.33',Accept:'*/*'}}
+    if(u.protocol==='https:') options.rejectUnauthorized=true
+    const req=client.get(u,options,res=>{
       if(res.statusCode!==200){res.destroy();reject(Object.assign(new Error('HTTP '+res.statusCode),{safe:true}));return}
       const chunks=[]
       let length=0
@@ -110,9 +112,11 @@ async function main(){
   if(fresh){c.secret=require('node:crypto').randomBytes(32).toString('hex');c.proxies=[]}
   if(mode==='exit')setExit(c,JSON.parse(input))
   else {
-    check(['file','https'].includes(mode),'请使用导入脚本')
+    check(['file','https','http'].includes(mode),'请使用导入脚本')
     const wms=process.argv[3]==='wms'
-    const info=importNodes(mode==='file'?input:await download(input,wms),c,wms)
+    const allowHttp=process.argv[4]==='--allow-http'
+    check(mode!=='http'||allowHttp,'HTTP subscription requires explicit confirmation')
+    const info=importNodes(mode==='file'?input:await download(input,wms,allowHttp),c,wms)
     console.log('可用节点',info.nodes,'  客户端',info.client,'  地址映射',info.mapped,'  跳过未映射专用节点',info.skipped,'  未校验证书',info.unverified)
     if(wms && !info.client) console.log('此订阅没有可用的客户端专用节点，请核对订阅类型。')
   }

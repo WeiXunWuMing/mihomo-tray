@@ -115,15 +115,16 @@ async function writeConfig(content) {
   fs.renameSync(temp, configFile)
 }
 
-async function runImport(mode, kind, data) {
+async function runImport(mode, kind, data, allowHttp = false) {
   await requireStopped()
-  if (!['file', 'https'].includes(mode) || !['normal', 'wms'].includes(kind)) throw new Error('导入参数无效')
-  const result = await run(node, [importScript, mode, kind], data, 30000)
+  if (!['file', 'https', 'http'].includes(mode) || !['normal', 'wms'].includes(kind)) throw new Error('导入参数无效')
+  if (mode === 'http' && !allowHttp) throw new Error('HTTP 订阅需要明确确认风险')
+  const args = [importScript, mode, kind]
+  if (allowHttp) args.push('--allow-http')
+  const result = await run(node, args, data, 30000)
   if (result.code !== 0) throw new Error((result.stderr || result.stdout || '导入失败').trim().slice(-800))
   return result.stdout.trim()
-}
-
-async function saveEgress(value) {
+}async function saveEgress(value) {
   await requireStopped()
   if (!value || !['ISP', '住宅'].includes(value.name)) throw new Error('代理服务商名称无效')
   const result = await run(node, [importScript, 'exit'], JSON.stringify(value), 20000)
@@ -240,7 +241,7 @@ async function handle(request, response) {
     if (request.method === 'GET' && url.pathname === '/api/report') { sendJson(response, 200, fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, 'utf8')) : null); return }
     const body = request.method === 'POST' ? JSON.parse(await readBody(request) || '{}') : null
     if (request.method === 'POST' && url.pathname === '/api/config') { await writeConfig(body.content); sendJson(response, 200, { ok: true }); return }
-    if (request.method === 'POST' && url.pathname === '/api/import') { sendJson(response, 200, { ok: true, message: await runImport(body.mode, body.kind, body.data) }); return }
+    if (request.method === 'POST' && url.pathname === '/api/import') { sendJson(response, 200, { ok: true, message: await runImport(body.mode, body.kind, body.data, body.allowHttp === true) }); return }
     if (request.method === 'POST' && url.pathname === '/api/egress') { sendJson(response, 200, { ok: true, message: await saveEgress(body) }); return }
     if (request.method === 'POST' && url.pathname === '/api/engine') { const ok = body.enabled ? await startEngine() : await stopEngine(); sendJson(response, 200, { ok, state: await state() }); return }
     if (request.method === 'POST' && url.pathname === '/api/setting') {

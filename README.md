@@ -1,4 +1,4 @@
-﻿# Mihomo Standalone Rules Kit
+# Mihomo Standalone Rules Kit
 
 这是一个基于官方 Mihomo 内核的轻量分流交付包。它不包含账号、订阅链接、节点、ISP 或住宅代理凭据。
 
@@ -34,7 +34,7 @@ Windows 模板先处理下载域名，再处理下载规则集，然后处理 AI
 
 ## 面板控制中心
 
-双击 `Windows/MihomoLauncher.exe` 即可静默启动内核并打开已自动连接的 Zashboard。首次启动会先生成只含 `DIRECT` 的临时基础配置，并在桌面创建 `Zashboard - Mihomo.lnk`。之后优先从桌面快捷方式进入面板。首次配置在面板“设置”中导入普通或 WMSXWD 订阅，再保存 ISP / 住宅代理。这里还可以启动或停止本工具的 Mihomo、设置当前用户开机自启、开启流量统计，并查看或编辑完整 `private/config.yaml`。代理服务开启时会自动把 Windows 系统代理指向 `127.0.0.1:17901`，关闭时恢复开启前的设置。
+双击 `Windows/MihomoLauncher.exe` 即可静默启动内核并打开已自动连接的 Zashboard。首次启动会先生成只含 `DIRECT` 的临时基础配置，并在桌面创建 `Zashboard - Mihomo.lnk`。之后优先从桌面快捷方式进入面板。首次配置在面板“设置”中导入普通或 WMSXWD 订阅，再保存 ISP / 住宅代理。WMSXWD 官网若只提供 HTTP 地址，面板会要求勾选一次风险确认后才请求原地址。这里还可以启动或停止本工具的 Mihomo、设置当前用户开机自启、开启流量统计，并查看或编辑完整 `private/config.yaml`。代理服务开启时会自动把 Windows 系统代理指向 `127.0.0.1:17901`，关闭时恢复开启前的设置。
 
 配置关系保持简单。Mihomo 读取 `private/config.yaml`，Zashboard 只是本地控制面板。换订阅时先关闭“代理服务”，重新导入并保存配置，再重新启动代理。专业用户可以直接编辑 `private/config.yaml`，保存前会执行 Mihomo 官方校验。
 
