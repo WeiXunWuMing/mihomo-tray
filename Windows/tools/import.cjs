@@ -116,6 +116,11 @@ function save(c) {
   try {fs.writeFileSync(temp,next,{flag:'wx'}); fs.renameSync(temp,file)}
   finally {if(fs.existsSync(temp))fs.unlinkSync(temp)}
 }
+function repairSecret(c) {
+  if (typeof c.secret === 'string' && /^[a-f0-9]{64}$/i.test(c.secret)) return false
+  c.secret=crypto.randomBytes(32).toString('hex')
+  return true
+}
 function download(address,wms,allowHttp=false) {
   const u=new URL(address)
   check(!u.username&&!u.password&&!u.hash&&(u.protocol==='https:'||(u.protocol==='http:'&&allowHttp)),'订阅地址不符合要求')
@@ -154,6 +159,12 @@ async function main(){
     console.log('已创建面板初始化配置。导入订阅后才会启用节点分流。')
     return
   }
+  if(mode==='repair-secret'){
+    check(!fresh,'配置不存在，请先初始化')
+    if(repairSecret(c)) save(c)
+    console.log('已检查控制器密钥。')
+    return
+  }
   if(fresh){c.secret=require('node:crypto').randomBytes(32).toString('hex');c.proxies=[]}
   if(mode==='exit')setExit(c,JSON.parse(input))
   else {
@@ -173,4 +184,4 @@ if(require.main===module)main().catch(e=>{
   console.error(e.safe?e.message:'导入失败，原配置已保留。')
   process.exitCode=1
 })
-module.exports={importNodes,setExit,decodeWmsMap,loadWmsMap}
+module.exports={importNodes,setExit,decodeWmsMap,loadWmsMap,repairSecret}

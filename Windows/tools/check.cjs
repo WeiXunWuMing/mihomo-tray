@@ -35,7 +35,11 @@ async function test() {
   const d=ruleIndex('RULE-SET,download,'), de=ruleIndex('RULE-SET,download-extra,'), gd=ruleIndex('RULE-SET,game-download,'), aiRule=ruleIndex('DOMAIN-SUFFIX,openai.com,')
   assert.ok(d>=0 && de>d && gd>de && aiRule>gd)
   for(const i of [d,de,gd]) { assert.equal(c.rules[i].split(',').at(-1),download); assert.equal(c.rules[i+1].split(',').at(-1),'REJECT') }
-  const {importNodes,setExit}=require('./import.cjs')
+  const {importNodes,setExit,repairSecret}=require('./import.cjs')
+  const repaired=structuredClone(c); delete repaired.secret
+  assert.equal(repairSecret(repaired),true)
+  assert.match(repaired.secret,/^[a-f0-9]{64}$/)
+  assert.equal(repairSecret(repaired),false)
   const fixture=structuredClone(c)
   fixture.proxies=[]
   const fake05={type:'anytls',name:'美国05-客户端',port:443,server:'192.0.2.8',password:'mock'}

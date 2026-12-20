@@ -77,6 +77,15 @@ function Test-Installation {
     if ((Get-FileHash -LiteralPath $exe).Hash -ne 'A4FBF2B8BC2B5416CE2D0D392AC59F2E0A234EA4FCF635B66BD21E62EA9641B9') {throw '内核与已验证版本不一致。'}
     if (!(Test-Path -LiteralPath "$root\zashboard\dist\index.html")) {throw '缺少本地面板。'}
 }
+function Ensure-ControllerSecret {
+    if (!(Test-Path -LiteralPath $file)) { return }
+    $current=[IO.File]::ReadAllText($file)
+    if ($current -match '(?mi)^secret:\s*[a-f0-9]{64}\s*$') { return }
+    Protect-ConfigFolder
+    '' | & "$PSScriptRoot\node.exe" "$PSScriptRoot\import.cjs" repair-secret
+    if($LASTEXITCODE){throw '配置缺少控制器密钥，自动修复失败。'}
+    $script:config=[IO.File]::ReadAllText($file)
+}
 function Open-Panel {
     $helperToken=Start-ControlHelper
     $currentConfig=[IO.File]::ReadAllText($file)
@@ -113,6 +122,7 @@ try {
                 $config=[IO.File]::ReadAllText($file)
                 Write-Host '首次启动已创建临时基础配置。请在 Zashboard 设置中导入自己的订阅。' -ForegroundColor Yellow
             }
+            Ensure-ControllerSecret
             $ports=@(17901,19091)
             $net=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
             if ($net.GetActiveTcpListeners() | Where-Object {$_.Port -in $ports}) {throw '端口被占用，未停止任何进程。'}
@@ -131,6 +141,7 @@ try {
                 '' | & "$PSScriptRoot\node.exe" "$PSScriptRoot\import.cjs" bootstrap
                 if($LASTEXITCODE){throw '无法创建面板初始化配置。'}
             }
+            Ensure-ControllerSecret
             Test-Installation
             $helperToken=Start-ControlHelper
             Invoke-ControlEngine $helperToken $true | Out-Null
