@@ -49,6 +49,8 @@ async function test() {
   assert.throws(()=>importNodes(sub([{...fake05,'dialer-proxy':'DIRECT'}]),fixture))
   assert.throws(()=>importNodes(sub([{...fake05,server:'127.0.0.1'}]),fixture))
   assert.equal(importNodes(sub([fixtureNode,fake05],{'mapping.example.org':'192.0.2.1'}),fixture,true).mapped,1)
+  const externalMapped=structuredClone(c); externalMapped.proxies=[]
+  assert.equal(importNodes(sub([fixtureNode]),externalMapped,true,{'mapping.example.org':'192.0.2.1'}).mapped,1)
   assert.ok(fixture['proxy-groups'].find(g=>g.name==='🔒 WMSXWD 客户端').proxies.includes(fake05.name))
   assert.equal(fixture.tun.enable,false)
   assert.deepEqual(fixture.rules,c.rules)

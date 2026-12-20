@@ -1,10 +1,14 @@
 // Only the subscription's outbound nodes are accepted. No provider-supplied routes, listeners or scripts.
-const fs = require('node:fs'), path = require('node:path'), net = require('node:net')
+const fs = require('node:fs'), path = require('node:path'), net = require('node:net'), https = require('node:https'), crypto = require('node:crypto')
 const {spawnSync} = require('node:child_process')
 const yaml = require('yaml')
 const root = path.dirname(__dirname), file = path.join(root, 'private','config.yaml')
 const template = path.join(__dirname,'template.yaml')
 const limit = 4 * 1024 * 1024
+const wmsMapLimit = 256 * 1024
+const wmsMapUrls = ['https://wmxos.oss-cn-shenzhen.aliyuncs.com/wm1/wm1xiaoyuan200.json']
+const wmsMapKey = Buffer.from('crOzBs5DROpB#ryNtvIQDav#qmPWaLt9')
+const wmsMapIv = Buffer.from('!9I#x!x1YoMPEATE')
 const check = (ok,msg) => { if (!ok) throw Object.assign(new Error(msg),{safe:true}) }
 const readYaml = text => yaml.parse(text,{maxAliasCount:50,logLevel:'error'})
 const fields = new Set(('name type server port password uuid alterId cipher udp tls sni servername client-fingerprint fingerprint skip-cert-verify alpn network ws-opts grpc-opts reality-opts flow packet-encoding udp-over-tcp udp-over-tcp-version packet-addr ip-version').split(' '))
@@ -14,9 +18,50 @@ function validateEndpoint(p) {
     !/^(?:0\.|10\.|127\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|localhost\b)|\.(?:localhost|local|invalid)$/i.test(p.server) &&
     Number.isInteger(p.port) && p.port>0 && p.port<=65535,'线路地址或端口无效')
 }
-function importNodes(text,c,wms=false) {
+function fetchWmsMapBytes(address) {
+  const u = new URL(address)
+  check(u.protocol === 'https:', 'WMSXWD 映射地址必须使用 HTTPS')
+  return new Promise((resolve,reject) => {
+    const req = https.get(u, { agent:false, rejectUnauthorized:true, signal:AbortSignal.timeout(12000), headers:{Accept:'*/*'} }, res => {
+      if (res.statusCode !== 200) { res.resume(); reject(new Error('HTTP '+res.statusCode)); return }
+      const chunks=[]; let length=0
+      res.on('data', b => { length += b.length; if (length > wmsMapLimit) { res.destroy(new Error('size')); return } chunks.push(b) })
+      res.on('error', reject)
+      res.on('end', () => resolve(Buffer.concat(chunks)))
+    })
+    req.on('error', reject)
+  })
+}
+function decodeWmsMap(raw) {
+  const text = raw.toString('utf8').trim()
+  let plain = text
+  if (!/^[\[{]/.test(text)) {
+    const decipher = crypto.createDecipheriv('aes-256-cbc', wmsMapKey, wmsMapIv)
+    plain = Buffer.concat([decipher.update(Buffer.from(text, 'base64')), decipher.final()]).toString('utf8')
+  }
+  const value = JSON.parse(plain)
+  const rows = Array.isArray(value) ? value : value?.campusNetwork || value?.hosts || []
+  const hosts = Object.create(null)
+  for (const row of rows) {
+    const domain = typeof row?.domain === 'string' ? row.domain.trim().toLowerCase() : ''
+    const ip = net.isIPv4(row?.ip) ? row.ip : (Array.isArray(row?.targets) && net.isIPv4(row.targets[0]) ? row.targets[0] : '')
+    if (/^(?!-)[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain) && ip) hosts[domain] = ip
+  }
+  check(Object.keys(hosts).length > 0, 'WMSXWD 映射文件为空')
+  return hosts
+}
+async function loadWmsMap() {
+  let last = '未找到映射文件'
+  for (const address of wmsMapUrls) {
+    try { return {hosts:decodeWmsMap(await fetchWmsMapBytes(address)), source:'WMSXWD OSS'} }
+    catch (e) { last = e.message }
+  }
+  return {hosts:Object.create(null), source:`未获取（${last}）`}
+}
+function importNodes(text,c,wms=false,externalHosts={}) {
   const data = readYaml(text), source=data?.proxies
   const hosts=Object.create(null)
+  const mapped = {...externalHosts, ...(data.hosts || {})}
   check(Array.isArray(source) && source.length>0 && source.length<=500,'订阅不含有效节点')
   const ids = new Set(['DIRECT','REJECT','GLOBAL','PASS','COMPATIBLE','ISP','住宅',...c['proxy-groups'].map(g=>g.name)])
   const nodes = source.map(p=>{
@@ -29,7 +74,7 @@ function importNodes(text,c,wms=false) {
   }).filter(p=>{
     if(!wms || !p.name.includes('客户端') || net.isIPv4(p.server)) return true
     // WMSXWD 专用域名需要本人订阅内明确提供对应映射，避免交给公共 DNS。
-    const ip=data.hosts?.[p.server]
+    const ip=mapped[p.server] || mapped[p.server.toLowerCase()]
     if(!net.isIPv4(ip)) return false
     validateEndpoint({server:ip,port:p.port})
     hosts[p.server]=ip
@@ -116,8 +161,9 @@ async function main(){
     const wms=process.argv[3]==='wms'
     const allowHttp=process.argv[4]==='--allow-http'
     check(mode!=='http'||allowHttp,'HTTP subscription requires explicit confirmation')
-    const info=importNodes(mode==='file'?input:await download(input,wms,allowHttp),c,wms)
-    console.log('订阅节点',info.source,'  可用节点',info.nodes,'  客户端',info.client,'  地址映射',info.mapped,'  跳过未映射专用节点',info.skipped,'  未校验证书',info.unverified)
+    const mapping=wms?await loadWmsMap():{hosts:{},source:'不适用'}
+    const info=importNodes(mode==='file'?input:await download(input,wms,allowHttp),c,wms,mapping.hosts)
+    console.log('订阅节点',info.source,'  可用节点',info.nodes,'  客户端',info.client,'  地址映射',info.mapped,'  映射来源',mapping.source,'  跳过未映射专用节点',info.skipped,'  未校验证书',info.unverified)
     if(wms && !info.client) console.log('此订阅没有可用的客户端专用节点，请核对订阅类型。')
   }
   save(c)
@@ -127,4 +173,4 @@ if(require.main===module)main().catch(e=>{
   console.error(e.safe?e.message:'导入失败，原配置已保留。')
   process.exitCode=1
 })
-module.exports={importNodes,setExit}
+module.exports={importNodes,setExit,decodeWmsMap,loadWmsMap}
