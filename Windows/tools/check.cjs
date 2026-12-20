@@ -66,6 +66,11 @@ async function test() {
   setExit(fixture,{...land,name:'住宅'})
   setExit(fixture,{...land,name:'ISP'})
   assert.equal(fixture['proxy-groups'][2].proxies[0],'住宅')
+  const ispFirst=structuredClone(c)
+  ispFirst.proxies=[]
+  ispFirst['proxy-groups'][2].proxies=[vpn]
+  setExit(ispFirst,{...land,name:'ISP'})
+  assert.equal(ispFirst['proxy-groups'][2].proxies[0],'ISP')
   setExit(fixture,{name:'住宅',type:'remove'})
   assert.equal(fixture['proxy-groups'][2].proxies[0],'ISP')
   assert.ok(!fixture['proxy-groups'].some(g=>g.proxies.includes('住宅')))

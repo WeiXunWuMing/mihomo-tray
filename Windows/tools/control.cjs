@@ -163,9 +163,11 @@ async function saveEgress(value) {
 }
 
 function readNetwork() {
-  if (!fs.existsSync(configFile)) return { allowLan: false, bindAddress: '127.0.0.1', tun: false, autoRoute: false, autoDetectInterface: false }
+  if (!fs.existsSync(configFile)) return { port: 17901, allowLan: false, bindAddress: '127.0.0.1', tun: false, autoRoute: false, autoDetectInterface: false }
   const c = yaml.parse(fs.readFileSync(configFile, 'utf8')) || {}
+  const port = Number(c['mixed-port'])
   return {
+    port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 17901,
     allowLan: c['allow-lan'] === true,
     bindAddress: c['bind-address'] || '127.0.0.1',
     tun: c.tun?.enable === true,
@@ -177,8 +179,11 @@ function readNetwork() {
 async function saveNetwork(value) {
   await requireStopped()
   const c = yaml.parse(fs.readFileSync(configFile, 'utf8')) || {}
+  const port = value?.port === undefined ? readNetwork().port : Number(value.port)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('代理端口必须是 1 到 65535 之间的整数')
   const allowLan = value?.allowLan === true
   const tun = value?.tun === true
+  c['mixed-port'] = port
   c['allow-lan'] = allowLan
   c['bind-address'] = allowLan ? '0.0.0.0' : '127.0.0.1'
   c.tun = { ...(c.tun || {}), enable: tun, 'auto-route': tun, 'auto-detect-interface': tun }
@@ -288,7 +293,7 @@ function setSystemProxy(enabled, settings) {
       ProxyEnable: readReg('ProxyEnable'), ProxyServer: readReg('ProxyServer'), ProxyOverride: readReg('ProxyOverride')
     }
     reg(['add', internetKey, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f'])
-    reg(['add', internetKey, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', '127.0.0.1:17901', '/f'])
+    reg(['add', internetKey, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', `127.0.0.1:${readNetwork().port}`, '/f'])
     reg(['add', internetKey, '/v', 'ProxyOverride', '/t', 'REG_SZ', '/d', '<local>', '/f'])
     settings.systemProxyEnabled = true
   } else {

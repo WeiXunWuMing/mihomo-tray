@@ -45,9 +45,11 @@
       const value = name === 'stats' ? state.statsRunning : state.autostart
       button.className = `mi-switch ${value ? 'on' : ''}`; button.querySelector('b').textContent = value ? '开' : '关'
     }
-    root.querySelector('.mi-engine-note').textContent = state.engineRunning ? '代理服务正在运行，Windows 系统代理已指向 127.0.0.1:17901。配置修改需要先关闭代理。' : '代理服务已停止，可以导入订阅或保存配置。'
+    root.querySelector('.mi-engine-note').textContent = state.engineRunning ? `代理服务正在运行，Windows 系统代理已指向 127.0.0.1:${state.network?.port || 17901}。配置修改需要先关闭代理。` : '代理服务已停止，可以导入订阅或保存配置。'
     root.querySelector('[data-config-save]').disabled = state.engineRunning
     const network = state.network || {}
+    const portInput = root.querySelector('[data-network-port]')
+    if (portInput && document.activeElement !== portInput) portInput.value = network.port || 17901
     for (const [name, value] of [['tun', network.tun], ['lan', network.allowLan]]) {
       const button = root.querySelector(`[data-network="${name}"]`)
       if (button) { button.className = `mi-switch ${value ? 'on' : ''}`; button.querySelector('b').textContent = value ? '开' : '关' }
@@ -63,12 +65,13 @@
   }
   async function networkSetting(name, value) {
     try {
+      if (name === 'port' && (!Number.isInteger(value) || value < 1 || value > 65535)) throw new Error('代理端口必须是 1 到 65535 之间的整数')
       if (name === 'tun' && value && !confirm('TUN 会接管系统路由，需要管理员权限，可能短暂改变网络。确定继续吗？')) return
       if (name === 'lan' && value && !confirm('允许局域网后，同一局域网设备可以连接本机代理端口。确定继续吗？')) return
       await stopBeforeEdit()
       const current = state.network || {}
-      const result = await api('/api/network', { method:'POST', body:JSON.stringify({ tun:name === 'tun' ? value : current.tun === true, allowLan:name === 'lan' ? value : current.allowLan === true }) })
-      state = result.state; renderState(); message(name === 'tun' ? 'TUN 配置已保存，重新启动代理后生效' : '局域网接入配置已保存，重新启动代理后生效')
+      const result = await api('/api/network', { method:'POST', body:JSON.stringify({ port:name === 'port' ? value : current.port, tun:name === 'tun' ? value : current.tun === true, allowLan:name === 'lan' ? value : current.allowLan === true }) })
+      state = result.state; renderState(); message(name === 'tun' ? 'TUN 配置已保存，重新启动代理后生效' : name === 'lan' ? '局域网接入配置已保存，重新启动代理后生效' : `代理端口已保存为 ${value}，重新启动代理后生效`)
     } catch (error) { message(error.message, true) }
   }
   async function refreshRuleStatus() {
@@ -94,7 +97,8 @@
         <div class="mi-card"><strong>开机自启 ${info('写入当前 Windows 用户的启动项，不需要管理员权限。')}</strong><button class="mi-switch" data-setting="autostart">随 Windows 启动 <b>关</b></button><div class="mi-help">开机后静默启动本工具内核，需要时再打开面板。</div></div>
         <div class="mi-card"><strong>流量统计 ${info('只读采样本机连接表，收集规则未命中的域名，不会自动修改规则。')}</strong><button class="mi-switch" data-setting="stats">采样未命中域名 <b>关</b></button><div class="mi-help">报告位于 reports/traffic-stats.json。</div></div>
         <div class="mi-card"><strong>TUN 接管 ${info('让 Mihomo 接管系统路由，可覆盖没有系统代理设置的应用。需要管理员权限，默认关闭。')}</strong><button class="mi-switch" data-network="tun">TUN 模式 <b>关</b></button><div class="mi-help">保存后重启代理生效，失败时关闭该开关即可恢复普通模式。</div></div>
-        <div class="mi-card"><strong>局域网连接 ${info('打开后监听 0.0.0.0，同一局域网设备可使用本机 17901 端口。默认关闭。')}</strong><button class="mi-switch" data-network="lan">允许局域网 <b>关</b></button><div class="mi-help">只改变 Mihomo 入站监听，不会暴露控制面板。</div></div>
+        <div class="mi-card"><strong>局域网连接 ${info('打开后监听 0.0.0.0，同一局域网设备可使用当前代理端口。默认关闭。')}</strong><button class="mi-switch" data-network="lan">允许局域网 <b>关</b></button><div class="mi-help">只改变 Mihomo 入站监听，不会暴露控制面板。</div></div>
+        <div class="mi-card"><strong>本机代理端口 ${info('Windows 系统代理会跟随这里的端口。默认 17901，也可以改成常用的 7891。')}</strong><div class="mi-row"><input class="mi-input" type="number" min="1" max="65535" inputmode="numeric" data-network-port><button class="mi-button" data-network-port-save>保存端口</button></div><div class="mi-help">修改前会停止代理，保存后重新打开代理服务。</div></div>
         <div class="mi-card"><strong>桌面快捷方式 ${info('不会在启动时自动创建。点击后创建当前工具的快捷方式，并使用 Mihomo 图标。')}</strong><button class="mi-button" data-create-shortcut>创建 Zashboard 快捷方式</button><div class="mi-help">快捷方式只启动本目录的 MihomoLauncher.exe。</div></div>
       </div>
       <h3>订阅导入 ${info('导入前会要求代理服务停止。HTTPS 或明确确认后的 HTTP 地址只请求原地址，不跟随跳转。')}</h3><div class="mi-card"><div class="mi-import-row file-row"><select class="mi-select" data-import-kind><option value="normal">普通 Clash / Mihomo</option><option value="wms">WMSXWD 专用订阅（自动补地址映射）</option></select><input class="mi-input" type="file" accept=".yaml,.yml,text/yaml,text/plain" data-import-file></div><div class="mi-import-row url-row"><input class="mi-input" placeholder="或粘贴 HTTPS / HTTP 订阅地址" data-import-url><button class="mi-button primary" data-import>导入订阅</button></div><label class="mi-help"><input type="checkbox" data-allow-http> 我已确认 HTTP 订阅会让沿途网络看到 token 和节点凭据，仅允许本次原地址请求</label><div class="mi-help">选择 WMSXWD 后会自动读取官方 HTTPS 地址映射。导入结果会显示订阅总数、可用数和跳过原因。</div></div>
@@ -109,6 +113,7 @@
     mask.querySelector('[data-setting="engine"]').onclick = async () => { try { const enabled = !state.engineRunning; const result = await api('/api/engine', { method: 'POST', body: JSON.stringify({ enabled }) }); state = result.state; renderState(); message(enabled ? '代理服务已启动' : '代理服务已停止') } catch (error) { message(error.message, true) } }
     for (const name of ['autostart', 'stats']) mask.querySelector(`[data-setting="${name}"]`).onclick = () => { const current = name === 'stats' ? state.statsRunning : state.autostart; setting(name, !current) }
     for (const name of ['tun', 'lan']) mask.querySelector(`[data-network="${name}"]`).onclick = () => { const current = name === 'tun' ? state.network?.tun === true : state.network?.allowLan === true; networkSetting(name, !current) }
+    mask.querySelector('[data-network-port-save]').onclick = () => networkSetting('port', Number(mask.querySelector('[data-network-port]').value))
     mask.querySelector('[data-create-shortcut]').onclick = async () => { try { const result=await api('/api/shortcut',{method:'POST',body:'{}'}); message(result.message || '已创建桌面快捷方式') } catch (error) { message(error.message, true) } }
     mask.querySelector('[data-import]').onclick = async () => { try { const file = mask.querySelector('[data-import-file]').files[0]; const url = mask.querySelector('[data-import-url]').value.trim(); if (!file && !url) throw new Error('请选择 YAML 文件或填写订阅地址'); const data = file ? await file.text() : url; let mode = 'file'; let allowHttp = false; if (!file) { const parsed = new URL(url); if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('只接受 HTTP 或 HTTPS 原始地址'); mode = parsed.protocol === 'http:' ? 'http' : 'https'; allowHttp = mode === 'http' && mask.querySelector('[data-allow-http]').checked; if (mode === 'http' && !allowHttp) throw new Error('HTTP 订阅请先勾选风险确认'); } await stopBeforeEdit(); message('正在导入，请稍候'); const result = await api('/api/import', { method: 'POST', body: JSON.stringify({ mode, kind: mask.querySelector('[data-import-kind]').value, data, allowHttp }) }); mask.querySelector('[data-allow-http]').checked = false; message(`${result.message || '导入完成'}，请重新打开代理服务`); await refresh() } catch (error) { message(error.message, true) } }
     mask.querySelector('[data-egress-parse]').onclick = async () => { try { const value = await api('/api/egress/parse', { method:'POST', body:JSON.stringify({ name:mask.querySelector('[data-egress-name]').value, raw:mask.querySelector('[data-egress-raw]').value }) }); const p=value.value; mask.querySelector('[data-egress-type]').value=p.type; mask.querySelector('[data-egress-server]').value=p.server; mask.querySelector('[data-egress-port]').value=p.port; mask.querySelector('[data-egress-user]').value=p.username; mask.querySelector('[data-egress-pass]').value=p.password; message(`已识别 ${p.type.toUpperCase()} ${p.server}:${p.port}，请点击保存`) } catch (error) { message(error.message, true) } }
