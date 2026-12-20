@@ -47,7 +47,7 @@ function importNodes(text,c,wms=false) {
   pre.proxies=[vpn.name,...(clientGroup && clientNodes.length ? [clientGroup.name] : []),...names]
   download.proxies=[vpn.name,...(clientGroup && clientNodes.length ? [clientGroup.name] : []),...names]
   c.proxies=[...c.proxies.filter(p=>p['dialer-proxy']),...nodes]
-  return {nodes:nodes.length,client:clientNodes.length,preferred:preferred.name,skipped:source.length-nodes.length,mapped:Object.keys(hosts).length,unverified:nodes.filter(p=>p['skip-cert-verify']&&!p.fingerprint).length}
+  return {source:source.length,nodes:nodes.length,client:clientNodes.length,preferred:preferred.name,skipped:source.length-nodes.length,mapped:Object.keys(hosts).length,unverified:nodes.filter(p=>p['skip-cert-verify']&&!p.fingerprint).length}
 }
 function setExit(c,p) {
   const [vpn,pre,ai]=c['proxy-groups']
@@ -117,7 +117,7 @@ async function main(){
     const allowHttp=process.argv[4]==='--allow-http'
     check(mode!=='http'||allowHttp,'HTTP subscription requires explicit confirmation')
     const info=importNodes(mode==='file'?input:await download(input,wms,allowHttp),c,wms)
-    console.log('可用节点',info.nodes,'  客户端',info.client,'  地址映射',info.mapped,'  跳过未映射专用节点',info.skipped,'  未校验证书',info.unverified)
+    console.log('订阅节点',info.source,'  可用节点',info.nodes,'  客户端',info.client,'  地址映射',info.mapped,'  跳过未映射专用节点',info.skipped,'  未校验证书',info.unverified)
     if(wms && !info.client) console.log('此订阅没有可用的客户端专用节点，请核对订阅类型。')
   }
   save(c)
