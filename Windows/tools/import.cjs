@@ -23,7 +23,7 @@ function fetchWmsMapBytes(address) {
   check(u.protocol === 'https:', 'WMSXWD 映射地址必须使用 HTTPS')
   return new Promise((resolve,reject) => {
     const req = https.get(u, { agent:false, rejectUnauthorized:true, signal:AbortSignal.timeout(12000), headers:{Accept:'*/*'} }, res => {
-      if (res.statusCode !== 200) { res.resume(); reject(new Error('HTTP '+res.statusCode)); return }
+      if (res.statusCode !== 200) { res.resume(); reject(new Error('WMS 映射服务器返回 HTTP '+res.statusCode)); return }
       const chunks=[]; let length=0
       res.on('data', b => { length += b.length; if (length > wmsMapLimit) { res.destroy(new Error('size')); return } chunks.push(b) })
       res.on('error', reject)
@@ -125,7 +125,7 @@ function download(address,wms,allowHttp=false) {
       headers:wms?{'User-Agent':'wmsxwd123 clash.meta/1.0',wmsxwd1:'2.0.0',Accept:'*/*'}:{'User-Agent':'clash.meta/1.19.33',Accept:'*/*'}}
     if(u.protocol==='https:') options.rejectUnauthorized=true
     const req=client.get(u,options,res=>{
-      if(res.statusCode!==200){res.destroy();reject(Object.assign(new Error('HTTP '+res.statusCode),{safe:true}));return}
+      if(res.statusCode!==200){res.destroy();reject(Object.assign(new Error('订阅服务器返回 HTTP '+res.statusCode),{safe:true}));return}
       const chunks=[]
       let length=0
       res.on('data',b=>{length+=b.length;if(length>limit)res.destroy(new Error('size'));else chunks.push(b)})
