@@ -191,7 +191,8 @@ async function startEngine() {
     const settings = loadSettings()
     if (settings.systemProxyEnabled) { try { setSystemProxy(false, settings); saveSettings(settings) } catch {} }
   })
-  for (let i = 0; i < 15; i++) {
+  // Geodata initialization can be slow on the first run. Keep the child alive while Mihomo finishes loading.
+  for (let i = 0; i < 100; i++) {
     if (await controllerAlive()) {
       const settings = loadSettings()
       setSystemProxy(true, settings); saveSettings(settings)

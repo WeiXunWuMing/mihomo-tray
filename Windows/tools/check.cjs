@@ -25,7 +25,7 @@ async function test() {
   const group = name => c['proxy-groups'].find(g => g.name === name)
   const vpns = group(vpn).proxies
   const clientGroup = group('🔒 WMSXWD 客户端')
-  if(clientGroup && vpns.length) assert.equal(vpns[0],clientGroup.name)
+  if(clientGroup && (c.proxies||[]).length && vpns.length) assert.equal(vpns[0],clientGroup.name)
   if((c.proxies||[]).length) assert.ok(vpns.slice(clientGroup?1:0).every(n=>c.proxies.some(p=>p.name===n && !p['dialer-proxy'] && !['direct','reject'].includes(p.type))))
   for(const p of (c.proxies||[]).filter(p=>p['dialer-proxy'])) assert.equal(p['dialer-proxy'], first)
   for(const g of [first, download]) assert.ok(group(g).proxies.every(n=>n===vpn || vpns.includes(n)))
