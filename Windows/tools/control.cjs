@@ -14,6 +14,7 @@ const privateDir = path.join(root, 'private')
 const configFile = path.join(privateDir, 'config.yaml')
 const tokenFile = path.join(privateDir, 'control.token')
 const githubTokenFile = path.join(privateDir, 'github.token')
+const rulesStateFile = path.join(privateDir, 'rules-state.json')
 const settingsFile = path.join(privateDir, 'control-settings.json')
 const reportFile = path.join(root, 'reports', 'traffic-stats.json')
 const importScript = path.join(__dirname, 'import.cjs')
@@ -25,6 +26,7 @@ const port = Number(process.env.MIHOMO_HELPER_PORT || 19092)
 const maxBody = 4 * 1024 * 1024
 const ruleFiles = ['domainset-download.txt', 'domainset-game-download.txt', 'non_ip-download.txt']
 const ruleBase = 'https://raw.githubusercontent.com/WeiXunWuMing/mihomo-tray/main/Windows/rules/'
+const githubRulesApi = 'https://api.github.com/repos/WeiXunWuMing/mihomo-tray/commits?path=Windows%2Frules&per_page=1'
 let engine = null
 let stats = null
 
@@ -48,6 +50,16 @@ function saveGithubToken(value) {
   if (!next) { try { fs.unlinkSync(githubTokenFile) } catch {} }
   else fs.writeFileSync(githubTokenFile, `${next}\n`, { flag: 'w' })
   return Boolean(next)
+}
+
+function readRulesState() {
+  try { return JSON.parse(fs.readFileSync(rulesStateFile, 'utf8')) } catch { return {} }
+}
+
+function saveRulesState(revision) {
+  const temp = `${rulesStateFile}.${process.pid}.tmp`
+  fs.writeFileSync(temp, `${JSON.stringify({ revision, updatedAt: new Date().toISOString() }, null, 2)}\n`)
+  fs.renameSync(temp, rulesStateFile)
 }
 
 function loadSettings() {
@@ -192,8 +204,38 @@ function fetchRule(address) {
   })
 }
 
+function fetchGitHubJson(address) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(address)
+    if (u.protocol !== 'https:' || u.hostname !== 'api.github.com') return reject(new Error('GitHub API 地址不受信任'))
+    const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'mihomo-tray-rules' }
+    if (githubToken()) headers.Authorization = `Bearer ${githubToken()}`
+    const req = require('node:https').get(u, { agent: false, rejectUnauthorized: true, headers, signal: AbortSignal.timeout(15000) }, response => {
+      if (response.statusCode !== 200) { response.resume(); reject(new Error(`GitHub 更新检查返回 HTTP ${response.statusCode}${response.statusCode === 404 ? '。私有仓库请先保存 GitHub Token' : ''}`)); return }
+      const chunks = []; let size = 0
+      response.on('data', chunk => { size += chunk.length; if (size > 512 * 1024) response.destroy(new Error('GitHub 更新信息过大')); else chunks.push(chunk) })
+      response.on('error', reject)
+      response.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { reject(new Error('GitHub 更新信息格式无效')) } })
+    })
+    req.on('error', reject)
+  })
+}
+
+async function latestRulesRevision() {
+  const rows = await fetchGitHubJson(githubRulesApi)
+  if (!Array.isArray(rows) || !rows[0]?.sha) throw new Error('GitHub 没有找到规则提交')
+  return rows[0].sha
+}
+
+async function checkRules() {
+  const remoteRevision = await latestRulesRevision()
+  const localRevision = readRulesState().revision || ''
+  return { remoteRevision, localRevision, updateAvailable: remoteRevision !== localRevision }
+}
+
 async function updateRules() {
   await requireStopped()
+  const remoteRevision = await latestRulesRevision()
   fs.mkdirSync(rulesDir, { recursive: true })
   const next = new Map()
   for (const name of ruleFiles) next.set(name, await fetchRule(`${ruleBase}${encodeURIComponent(name)}`))
@@ -214,7 +256,14 @@ async function updateRules() {
     }
     throw error
   }
-  return { files: ruleFiles.length, bytes: [...next.values()].reduce((sum, value) => sum + value.length, 0) }
+  saveRulesState(remoteRevision)
+  return { files: ruleFiles.length, bytes: [...next.values()].reduce((sum, value) => sum + value.length, 0), revision: remoteRevision }
+}
+
+async function createShortcut() {
+  const result = await run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'manage.ps1'), 'CreateShortcut'], '', 15000)
+  if (result.code !== 0) throw new Error((result.stderr || result.stdout || '快捷方式创建失败').trim().slice(-500))
+  return result.stdout.trim() || '已创建桌面快捷方式'
 }
 
 function reg(args) {
@@ -327,6 +376,7 @@ async function handle(request, response) {
     if (request.method === 'GET' && url.pathname === '/api/report') { sendJson(response, 200, fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, 'utf8')) : null); return }
     if (request.method === 'GET' && url.pathname === '/api/network') { sendJson(response, 200, readNetwork()); return }
     if (request.method === 'GET' && url.pathname === '/api/rules/token') { sendJson(response, 200, { configured: Boolean(githubToken()) }); return }
+    if (request.method === 'GET' && url.pathname === '/api/rules/check') { sendJson(response, 200, await checkRules()); return }
     const body = request.method === 'POST' ? JSON.parse(await readBody(request) || '{}') : null
     if (request.method === 'POST' && url.pathname === '/api/config') { await writeConfig(body.content); sendJson(response, 200, { ok: true }); return }
     if (request.method === 'POST' && url.pathname === '/api/import') { sendJson(response, 200, { ok: true, message: await runImport(body.mode, body.kind, body.data, body.allowHttp === true) }); return }
@@ -334,6 +384,7 @@ async function handle(request, response) {
     if (request.method === 'POST' && url.pathname === '/api/egress') { sendJson(response, 200, { ok: true, message: await saveEgress(body) }); return }
     if (request.method === 'POST' && url.pathname === '/api/network') { sendJson(response, 200, { ok: true, network: await saveNetwork(body), state: await state() }); return }
     if (request.method === 'POST' && url.pathname === '/api/rules/token') { sendJson(response, 200, { ok: true, configured: saveGithubToken(body.token) }); return }
+    if (request.method === 'POST' && url.pathname === '/api/shortcut') { sendJson(response, 200, { ok: true, message: await createShortcut() }); return }
     if (request.method === 'POST' && url.pathname === '/api/rules/update') { sendJson(response, 200, { ok: true, result: await updateRules() }); return }
     if (request.method === 'POST' && url.pathname === '/api/engine') { const ok = body.enabled ? await startEngine() : await stopEngine(); sendJson(response, 200, { ok, state: await state() }); return }
     if (request.method === 'POST' && url.pathname === '/api/setting') {
