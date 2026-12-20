@@ -48,6 +48,25 @@ function Start-ControlHelper {
     if(!(Test-Path -LiteralPath $helperTokenFile)){throw '控制中心未启动。'}
     (Get-Content -LiteralPath $helperTokenFile -Raw).Trim()
 }
+function Install-ZashboardShortcut {
+    $desktop=[Environment]::GetFolderPath('DesktopDirectory')
+    if (!$desktop) { return }
+    $shortcutPath=Join-Path $desktop 'Zashboard - Mihomo.lnk'
+    $target=Join-Path $root 'MihomoLauncher.exe'
+    if (!(Test-Path -LiteralPath $target)) { return }
+    $shell=New-Object -ComObject WScript.Shell
+    try {
+        $shortcut=$shell.CreateShortcut($shortcutPath)
+        $shortcut.TargetPath=$target
+        $shortcut.WorkingDirectory=$root
+        $shortcut.IconLocation="$target,0"
+        $shortcut.Description='打开 Mihomo 独立版与 Zashboard 面板'
+        $shortcut.Save()
+    } finally {
+        if ($shortcut) {[Runtime.InteropServices.Marshal]::ReleaseComObject($shortcut) | Out-Null}
+        if ($shell) {[Runtime.InteropServices.Marshal]::ReleaseComObject($shell) | Out-Null}
+    }
+}
 function Invoke-ControlEngine([string]$Token,[bool]$Enabled) {
     $req=[Net.HttpWebRequest]::Create('http://127.0.0.1:19092/api/engine')
     $req.Method='POST';$req.Proxy=$null;$req.ContentType='application/json';$req.Headers['X-Mihomo-Control-Token']=$Token
@@ -107,6 +126,7 @@ try {
             if ($LASTEXITCODE) {throw '独立版已退出。'}
         }
         'Launch' {
+            Install-ZashboardShortcut
             if(!$config){
                 Protect-ConfigFolder
                 '' | & "$PSScriptRoot\node.exe" "$PSScriptRoot\import.cjs" bootstrap
