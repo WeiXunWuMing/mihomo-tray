@@ -1,4 +1,4 @@
-﻿param([ValidateSet('Menu','Run','Panel','Import','Egress','Stats')][string]$Action='Menu')
+﻿param([ValidateSet('Menu','Run','Launch','LaunchBackground','Panel','Import','Egress','Stats')][string]$Action='Menu')
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $root
@@ -48,11 +48,35 @@ function Start-ControlHelper {
     if(!(Test-Path -LiteralPath $helperTokenFile)){throw '控制中心未启动。'}
     (Get-Content -LiteralPath $helperTokenFile -Raw).Trim()
 }
+function Invoke-ControlEngine([string]$Token,[bool]$Enabled) {
+    $req=[Net.HttpWebRequest]::Create('http://127.0.0.1:19092/api/engine')
+    $req.Method='POST';$req.Proxy=$null;$req.ContentType='application/json';$req.Headers['X-Mihomo-Control-Token']=$Token
+    $bytes=[Text.Encoding]::UTF8.GetBytes((@{enabled=$Enabled}|ConvertTo-Json -Compress));$req.ContentLength=$bytes.Length
+    $stream=$req.GetRequestStream();$stream.Write($bytes,0,$bytes.Length);$stream.Close()
+    $resp=$req.GetResponse();try{$reader=[IO.StreamReader]::new($resp.GetResponseStream());$result=$reader.ReadToEnd()|ConvertFrom-Json;$reader.Close();return $result}finally{$resp.Close()}
+}
+function Test-Installation {
+    if ((Get-FileHash -LiteralPath $exe).Hash -ne 'A4FBF2B8BC2B5416CE2D0D392AC59F2E0A234EA4FCF635B66BD21E62EA9641B9') {throw '内核与已验证版本不一致。'}
+    if (!(Test-Path -LiteralPath "$root\zashboard\dist\index.html")) {throw '缺少本地面板。'}
+}
+function Open-Panel {
+    $helperToken=Start-ControlHelper
+    $currentConfig=[IO.File]::ReadAllText($file)
+    $key=[regex]::Match($currentConfig,'(?m)^secret: ([a-f0-9]{64})\r?$').Groups[1].Value
+    if (!$key) {throw '未找到控制器密钥。'}
+    $req=[Net.HttpWebRequest]::Create("$base/version")
+    $req.Proxy=$null;$req.AllowAutoRedirect=$false;$req.Timeout=2000;$req.Headers['Authorization']="Bearer $key"
+    $resp=$req.GetResponse();try{if([int]$resp.StatusCode -ne 200){throw '面板身份核验失败。'}}finally{$resp.Close()}
+    $url="$base/ui/?hostname=127.0.0.1&port=19091&secret=$key&disableTunMode=1&disableUpgradeCore=1&mihomoHelper=http%3A%2F%2F127.0.0.1%3A19092&mihomoToken=$helperToken"
+    Start-Process -FilePath $url
+}
 function Read-MaskedValue([string]$Prompt) {
     $secure=Read-Host $Prompt -AsSecureString
     [Net.NetworkCredential]::new('', $secure).Password
 }
 try {
+    $openPanel=$Action -eq 'Launch'
+    if($Action -eq 'LaunchBackground'){$Action='Launch'}
     if ($Action -eq 'Menu') {
         Write-Host 'Mihomo    /    独立版 · 本机专用' -ForegroundColor Cyan
         if (!$config) {Write-Host '首次使用可直接选 1 启动，再用 Zashboard 右下角“设置”导入订阅和代理服务商。' -ForegroundColor Yellow}
@@ -75,35 +99,29 @@ try {
             $net=[Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
             if ($net.GetActiveTcpListeners() | Where-Object {$_.Port -in $ports}) {throw '端口被占用，未停止任何进程。'}
             if (($net.GetActiveUdpListeners() | Where-Object {$_.Port -eq 17901})) {throw 'UDP 17901 被占用。'}
-            if ((Get-FileHash -LiteralPath $exe).Hash -ne 'A4FBF2B8BC2B5416CE2D0D392AC59F2E0A234EA4FCF635B66BD21E62EA9641B9') {throw '内核与已验证版本不一致。'}
-            if (!(Test-Path -LiteralPath "$root\zashboard\dist\index.html")) {throw '缺少本地面板。'}
+            Test-Installation
             Start-ControlHelper | Out-Null
             Write-Host '保留本窗口。双击 Panel.cmd 打开面板。在本窗口按 Ctrl+C 停止。' -ForegroundColor Cyan
             Write-Host '代理服务启动后会自动将 Windows 系统代理设为 127.0.0.1:17901，停止时恢复原设置。'
             & $exe -d $root -f $file
             if ($LASTEXITCODE) {throw '独立版已退出。'}
         }
+        'Launch' {
+            if(!$config){
+                Protect-ConfigFolder
+                '' | & "$PSScriptRoot\node.exe" "$PSScriptRoot\import.cjs" bootstrap
+                if($LASTEXITCODE){throw '无法创建面板初始化配置。'}
+            }
+            Test-Installation
+            $helperToken=Start-ControlHelper
+            Invoke-ControlEngine $helperToken $true | Out-Null
+            for($i=0;$i -lt 40;$i++){if(Get-LabListener){break};Start-Sleep -Milliseconds 250}
+            if(!(Get-LabListener)){throw '代理服务启动失败，请检查配置文件。'}
+            if($openPanel){Open-Panel}
+        }
         'Panel' {
             if (!(Get-LabListener)) {throw '请先双击 Start.cmd 启动独立内核。'}
-            $helperToken=Start-ControlHelper
-            $key=[regex]::Match($config,'(?m)^secret: ([a-f0-9]{64})\r?$').Groups[1].Value
-            if (!$key) {throw '未找到控制器密钥。'}
-            $req=[Net.HttpWebRequest]::Create("$base/version")
-            $req.Proxy=$null; $req.AllowAutoRedirect=$false; $req.Timeout=2000
-            $req.Headers['Authorization']="Bearer $key"
-            $resp=$req.GetResponse()
-            try {if ([int]$resp.StatusCode -ne 200) {throw '面板身份核验失败。'}} finally {$resp.Close()}
-            Write-Host '首次使用请在连接页填写密钥。后端必须是 127.0.0.1:19091。' -ForegroundColor Cyan
-            Write-Host '按 C 将控制器密钥复制到剪贴板，其他键仅打开面板。'
-            $copy=([Console]::ReadKey($true).Key -eq 'C')
-            if($copy){Add-Type -AssemblyName System.Windows.Forms;Set-Clipboard -Value $key}
-            $url="$base/ui/?disableTunMode=1&disableUpgradeCore=1&mihomoHelper=http%3A%2F%2F127.0.0.1%3A19092&mihomoToken=$helperToken"
-            Start-Process -FilePath $url
-            if ($copy) {
-                Write-Host '请粘贴密钥连接。30 秒后将清除剪贴板中未被替换的密钥。'
-                Start-Sleep -Seconds 30
-                if ((Get-Clipboard -Raw) -ceq $key) {[Windows.Forms.Clipboard]::Clear() }
-            }
+            Open-Panel
         }
         'Import' {
             Write-Host '仅导入节点，保留当前 AI 分流和落地代理。凭据明文保存在 private 目录。' -ForegroundColor Yellow

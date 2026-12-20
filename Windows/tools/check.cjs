@@ -11,6 +11,7 @@ const listen = async s => { s.listen(0, host); await once(s, 'listening'); retur
 const free = async () => { const s = net.createServer(); const p = await listen(s); s.close(); return p }
 
 async function test() {
+  assert.ok(fs.existsSync(path.join(root,'MihomoLauncher.exe')), 'Rust launcher is missing')
   const privateFile=path.join(root,'private','config.yaml')
   const c = yaml.parse(read(fs.existsSync(privateFile)?'private/config.yaml':'tools/template.yaml').toString(), { logLevel: 'silent' })
   if(!c.secret)c.secret=key

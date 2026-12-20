@@ -7,6 +7,7 @@
   const cleanUrl = new URL(location.href)
   cleanUrl.searchParams.delete('mihomoHelper')
   cleanUrl.searchParams.delete('mihomoToken')
+  cleanUrl.searchParams.delete('secret')
   history.replaceState(null, '', cleanUrl)
 
   const api = async (path, options = {}) => {
@@ -60,7 +61,7 @@
     mask.innerHTML = `<div class="mihomo-control"><div class="mi-head"><div><h2>Mihomo 控制中心</h2><div class="mi-help">把常用操作放到这里，专业人员仍可直接编辑 config.yaml ${info('所有操作只连接本机 127.0.0.1，不会把控制接口暴露到局域网。')}</div></div><button class="mi-close">×</button></div><div class="mi-content">
       <h3>运行开关</h3><div class="mi-grid">
         <div class="mi-card"><strong>代理服务 ${info('启动或停止本工具自己的 Mihomo，并联动 Windows 系统代理。不会接管其他 VPN 客户端。')}</strong><button class="mi-switch" data-setting="engine">本机 Mihomo <b>关</b></button><div class="mi-help mi-engine-note"></div></div>
-        <div class="mi-card"><strong>开机自启 ${info('写入当前 Windows 用户的启动项，不需要管理员权限。')}</strong><button class="mi-switch" data-setting="autostart">随 Windows 启动 <b>关</b></button><div class="mi-help">开机后自动运行 Start.cmd，启动本工具内核。</div></div>
+        <div class="mi-card"><strong>开机自启 ${info('写入当前 Windows 用户的启动项，不需要管理员权限。')}</strong><button class="mi-switch" data-setting="autostart">随 Windows 启动 <b>关</b></button><div class="mi-help">开机后静默启动本工具内核，需要时再打开面板。</div></div>
         <div class="mi-card"><strong>流量统计 ${info('只读采样本机连接表，收集规则未命中的域名，不会自动修改规则。')}</strong><button class="mi-switch" data-setting="stats">采样未命中域名 <b>关</b></button><div class="mi-help">报告位于 reports/traffic-stats.json。</div></div>
       </div>
       <h3>订阅导入 ${info('导入前会要求代理服务停止。HTTPS 地址只请求原地址，不跟随跳转。')}</h3><div class="mi-card"><div class="mi-row"><select class="mi-select" data-import-kind><option value="normal">普通 Clash / Mihomo</option><option value="wms">WMSXWD 专用订阅</option></select><input class="mi-input" type="file" accept=".yaml,.yml,text/yaml,text/plain" data-import-file></div><div class="mi-row"><input class="mi-input" placeholder="或粘贴 HTTPS 订阅地址" data-import-url><button class="mi-button primary" data-import>导入订阅</button></div><div class="mi-help">本地 YAML 或 HTTPS 原始订阅二选一。导入会保留本工具的分流模板和二跳设置。</div></div>

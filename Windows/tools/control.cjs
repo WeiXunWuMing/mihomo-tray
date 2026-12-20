@@ -170,7 +170,7 @@ function setSystemProxy(enabled, settings) {
 }
 
 function setAutostart(enabled, settings) {
-  const command = `cmd.exe /d /c start "" "${path.join(root, 'Start.cmd')}"`
+  const command = `"${path.join(root, 'MihomoLauncher.exe')}" --background`
   if (enabled) reg(['add', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'MihomoStandalone', '/t', 'REG_SZ', '/d', command, '/f'])
   else { try { reg(['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'MihomoStandalone', '/f']) } catch {} }
   settings.autostart = enabled

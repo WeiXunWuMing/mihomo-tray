@@ -16,8 +16,8 @@
   <p class="lead">第一次使用先导入自己的 WMSXWD 订阅，再在 Zashboard 右下角“设置”里填写 ISP 或住宅代理。两类代理都可以不填，未配置时只使用 VPN 节点。</p>
   <section class="flow">
     <article class="step"><span class="num">1</span><h3>解压安装包</h3><p>放到自己的本地 NTFS 文件夹。不要放在网盘或公共目录。</p></article>
-    <article class="step"><span class="num">2</span><h3>启动代理</h3><p>双击 Start.cmd。首次会创建只含 DIRECT 的临时基础配置。代理服务开启后自动把 Windows 系统代理指向 127.0.0.1:17901。</p></article>
-    <article class="step"><span class="num">3</span><h3>打开面板</h3><p>双击 Panel.cmd，连接 127.0.0.1:19091，进入 Zashboard。</p></article>
+    <article class="step"><span class="num">2</span><h3>启动并打开面板</h3><p>双击 MihomoLauncher.exe。它会静默启动内核并自动打开已连接的 Zashboard。首次会创建只含 DIRECT 的临时基础配置。</p></article>
+    <article class="step"><span class="num">3</span><h3>确认代理服务</h3><p>代理服务开启后自动把 Windows 系统代理指向 127.0.0.1:17901。</p></article>
     <article class="step"><span class="num">4</span><h3>导入订阅</h3><p>设置 → 订阅导入 → 选择 WMSXWD 专用订阅 → 粘贴 HTTPS 地址 → 导入。</p></article>
     <article class="step"><span class="num">5</span><h3>填写二跳代理</h3><p>设置 → ISP / 住宅代理 → 填四项信息 → 选择 HTTP 或 SOCKS5 → 保存。</p></article>
   </section>
@@ -32,7 +32,7 @@
       <h2>设置里的几个开关</h2>
       <div class="settings">
         <div class="setting"><strong>代理服务 <span class="badge">建议先开</span></strong><span>启动或停止本工具 Mihomo，并联动 Windows 系统代理。不会操作其他 VPN。</span></div>
-        <div class="setting"><strong>开机自启</strong><span>写入当前 Windows 用户启动项，重启后自动运行 Start.cmd 启动本工具内核。</span></div>
+        <div class="setting"><strong>开机自启</strong><span>写入当前 Windows 用户启动项，重启后静默启动本工具内核，需要时再打开面板。</span></div>
         <div class="setting"><strong>流量统计</strong><span>只读采样连接表，收集未命中域名，不自动改规则。</span></div>
       </div>
     </article>
