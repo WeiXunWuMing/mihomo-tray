@@ -29,3 +29,5 @@ Mihomo 与 Zashboard  /  Windows x64
 五、面板控制中心
 双击 MihomoLauncher.exe 后即可在 Zashboard 右下角点击“设置”。可以直接导入订阅、保存 ISP 或住宅代理、切换代理服务、设置当前用户开机自启、打开流量统计。代理服务开启时自动接管 Windows 系统代理，关闭时恢复原设置，并读取或编辑完整 private\config.yaml。保存配置前会用官方内核校验，代理运行时不会覆盖配置。控制中心只监听 127.0.0.1，不会暴露到局域网。
 
+如果 Zashboard 提示密码错误且 private\config.yaml 没有 secret，可先双击 RepairSecret.cmd，再重新启动 MihomoLauncher.exe。该操作只修复控制器密钥，不启动代理，也不修改 Windows 系统代理。
+
