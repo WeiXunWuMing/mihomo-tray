@@ -94,13 +94,47 @@ function importNodes(text,c,wms=false,externalHosts={}) {
   c.proxies=[...c.proxies.filter(p=>p['dialer-proxy']),...nodes]
   return {source:source.length,nodes:nodes.length,client:clientNodes.length,preferred:preferred.name,skipped:source.length-nodes.length,mapped:Object.keys(hosts).length,unverified:nodes.filter(p=>p['skip-cert-verify']&&!p.fingerprint).length}
 }
-function setExit(c,p) {
+function decodeCredential(value) {
+  try { return decodeURIComponent(String(value || '')) } catch { throw new Error('代理配置中的用户名或密码编码无效') }
+}
+function parseEgress(value) {
+  if (!value || typeof value !== 'object') throw new Error('代理配置为空')
+  if (value.type === 'remove') return {name:value.name, type:'remove'}
+  let p = value
+  const raw = typeof value.raw === 'string' ? value.raw.trim() : ''
+  if (raw) {
+    if (/^(?:https?|socks5h?):\/\//i.test(raw)) {
+      let u
+      try { u = new URL(raw) } catch { throw new Error('代理地址格式无效') }
+      p = { type:u.protocol.replace(':','').toLowerCase(), server:u.hostname, port:Number(u.port), username:decodeCredential(u.username), password:decodeCredential(u.password) }
+    } else {
+      try { p = JSON.parse(raw) } catch {
+        try { p = readYaml(raw) } catch { throw new Error('无法识别代理配置，请粘贴 YAML、JSON 或代理 URI') }
+      }
+      if (Array.isArray(p?.proxies)) p = p.proxies.find(item => ['http','socks5','socks5h'].includes(String(item?.type || '').toLowerCase()))
+      else if (p?.proxy && typeof p.proxy === 'object') p = p.proxy
+      if (!p) throw new Error('配置中没有 HTTP 或 SOCKS5 代理')
+    }
+  }
+  const type = String(p.type || value.type || '').toLowerCase().replace('socks5h','socks5')
+  const parsed = {
+    name: value.name || p.name,
+    type,
+    server: String(p.server || p.host || p.address || '').trim(),
+    port: Number(p.port),
+    username: String(p.username ?? p.user ?? '').replace(/[\r\n\0]/g,''),
+    password: String(p.password ?? p.pass ?? '').replace(/[\r\n\0]/g,'')
+  }
+  check(['ISP','住宅'].includes(parsed.name),'仅支持 ISP 和住宅')
+  check(['http','socks5'].includes(parsed.type),'代理类型仅支持 HTTP 或 SOCKS5')
+  validateEndpoint(parsed)
+  return parsed
+}
+function setExit(c,value) {
+  const p=parseEgress(value)
   const [vpn,pre,ai]=c['proxy-groups']
-  check(['ISP','住宅'].includes(p.name),'仅支持 ISP 和住宅')
   c.proxies=c.proxies.filter(x=>x.name!==p.name)
   if(p.type!=='remove'){
-    validateEndpoint(p)
-    check(['http','socks5'].includes(p.type) && [p.username,p.password].every(s=>typeof s==='string'&&!/[\r\n\0]/.test(s)),'二跳参数错误')
     c.proxies.unshift({name:p.name,type:p.type,server:p.server,port:p.port,username:p.username,password:p.password,udp:false,'dialer-proxy':pre.name})
   }
   const out=c.proxies.filter(x=>x['dialer-proxy'] && !x.server.endsWith('.invalid')).map(x=>x.name)
@@ -184,4 +218,4 @@ if(require.main===module)main().catch(e=>{
   console.error(e.safe?e.message:'导入失败，原配置已保留。')
   process.exitCode=1
 })
-module.exports={importNodes,setExit,decodeWmsMap,loadWmsMap,repairSecret}
+module.exports={importNodes,setExit,parseEgress,decodeWmsMap,loadWmsMap,repairSecret}

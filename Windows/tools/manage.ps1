@@ -80,7 +80,7 @@ function Test-Installation {
 function Ensure-ControllerSecret {
     if (!(Test-Path -LiteralPath $file)) { return }
     $current=[IO.File]::ReadAllText($file)
-    if ($current -match '(?mi)^secret:\s*[a-f0-9]{64}\s*$') { return }
+    if ($current -match '(?mi)^secret:\s*["'']?[a-f0-9]{64}["'']?\s*$') { return }
     Protect-ConfigFolder
     '' | & "$PSScriptRoot\node.exe" "$PSScriptRoot\import.cjs" repair-secret
     if($LASTEXITCODE){throw '配置缺少控制器密钥，自动修复失败。'}
@@ -89,12 +89,12 @@ function Ensure-ControllerSecret {
 function Open-Panel {
     $helperToken=Start-ControlHelper
     $currentConfig=[IO.File]::ReadAllText($file)
-    $key=[regex]::Match($currentConfig,'(?m)^secret: ([a-f0-9]{64})\r?$').Groups[1].Value
+    $key=[regex]::Match($currentConfig,'(?mi)^secret:\s*["'']?([a-f0-9]{64})["'']?\s*$').Groups[1].Value
     if (!$key) {throw '未找到控制器密钥。'}
     $req=[Net.HttpWebRequest]::Create("$base/version")
     $req.Proxy=$null;$req.AllowAutoRedirect=$false;$req.Timeout=2000;$req.Headers['Authorization']="Bearer $key"
     $resp=$req.GetResponse();try{if([int]$resp.StatusCode -ne 200){throw '面板身份核验失败。'}}finally{$resp.Close()}
-    $url="$base/ui/?hostname=127.0.0.1&port=19091&secret=$key&disableTunMode=1&disableUpgradeCore=1&mihomoHelper=http%3A%2F%2F127.0.0.1%3A19092&mihomoToken=$helperToken"
+    $url="$base/ui/?hostname=127.0.0.1&port=19091&secret=$([uri]::EscapeDataString($key))&disableUpgradeCore=1&mihomoHelper=http%3A%2F%2F127.0.0.1%3A19092&mihomoToken=$([uri]::EscapeDataString($helperToken))"
     Start-Process -FilePath $url
 }
 function Read-MaskedValue([string]$Prompt) {

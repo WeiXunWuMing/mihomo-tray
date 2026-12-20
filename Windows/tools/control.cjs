@@ -7,6 +7,7 @@ const path = require('node:path')
 const http = require('node:http')
 const crypto = require('node:crypto')
 const { spawn, spawnSync } = require('node:child_process')
+const yaml = require('yaml')
 
 const root = path.dirname(__dirname)
 const privateDir = path.join(root, 'private')
@@ -16,10 +17,13 @@ const settingsFile = path.join(privateDir, 'control-settings.json')
 const reportFile = path.join(root, 'reports', 'traffic-stats.json')
 const importScript = path.join(__dirname, 'import.cjs')
 const statsScript = path.join(__dirname, 'stats.cjs')
+const rulesDir = path.join(root, 'rules')
 const mihomo = path.join(root, 'mihomo.exe')
 const node = process.execPath
 const port = Number(process.env.MIHOMO_HELPER_PORT || 19092)
 const maxBody = 4 * 1024 * 1024
+const ruleFiles = ['domainset-download.txt', 'domainset-game-download.txt', 'non_ip-download.txt']
+const ruleBase = 'https://raw.githubusercontent.com/WeiXunWuMing/mihomo-tray/main/Windows/rules/'
 let engine = null
 let stats = null
 
@@ -124,12 +128,78 @@ async function runImport(mode, kind, data, allowHttp = false) {
   const result = await run(node, args, data, 30000)
   if (result.code !== 0) throw new Error((result.stderr || result.stdout || '导入失败').trim().slice(-800))
   return result.stdout.trim()
-}async function saveEgress(value) {
+}
+async function saveEgress(value) {
   await requireStopped()
   if (!value || !['ISP', '住宅'].includes(value.name)) throw new Error('代理服务商名称无效')
   const result = await run(node, [importScript, 'exit'], JSON.stringify(value), 20000)
   if (result.code !== 0) throw new Error((result.stderr || result.stdout || '代理保存失败').trim().slice(-800))
   return result.stdout.trim()
+}
+
+function readNetwork() {
+  if (!fs.existsSync(configFile)) return { allowLan: false, bindAddress: '127.0.0.1', tun: false, autoRoute: false, autoDetectInterface: false }
+  const c = yaml.parse(fs.readFileSync(configFile, 'utf8')) || {}
+  return {
+    allowLan: c['allow-lan'] === true,
+    bindAddress: c['bind-address'] || '127.0.0.1',
+    tun: c.tun?.enable === true,
+    autoRoute: c.tun?.['auto-route'] === true,
+    autoDetectInterface: c.tun?.['auto-detect-interface'] === true
+  }
+}
+
+async function saveNetwork(value) {
+  await requireStopped()
+  const c = yaml.parse(fs.readFileSync(configFile, 'utf8')) || {}
+  const allowLan = value?.allowLan === true
+  const tun = value?.tun === true
+  c['allow-lan'] = allowLan
+  c['bind-address'] = allowLan ? '0.0.0.0' : '127.0.0.1'
+  c.tun = { ...(c.tun || {}), enable: tun, 'auto-route': tun, 'auto-detect-interface': tun }
+  if (tun && !c.tun.stack) c.tun.stack = 'mixed'
+  await writeConfig(yaml.stringify(c, { lineWidth: 0, aliasDuplicateObjects: false }))
+  return readNetwork()
+}
+
+function fetchRule(address) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(address)
+    if (u.protocol !== 'https:' || u.hostname !== 'raw.githubusercontent.com') return reject(new Error('规则地址不受信任'))
+    const req = require('node:https').get(u, { agent: false, rejectUnauthorized: true, headers: { Accept: 'text/plain' }, signal: AbortSignal.timeout(15000) }, response => {
+      if (response.statusCode !== 200) { response.resume(); reject(new Error(`GitHub 规则返回 HTTP ${response.statusCode}`)); return }
+      const chunks = []; let size = 0
+      response.on('data', chunk => { size += chunk.length; if (size > 4 * 1024 * 1024) response.destroy(new Error('规则文件超过 4 MiB')); else chunks.push(chunk) })
+      response.on('error', reject)
+      response.on('end', () => resolve(Buffer.concat(chunks)))
+    })
+    req.on('error', reject)
+  })
+}
+
+async function updateRules() {
+  await requireStopped()
+  fs.mkdirSync(rulesDir, { recursive: true })
+  const next = new Map()
+  for (const name of ruleFiles) next.set(name, await fetchRule(`${ruleBase}${encodeURIComponent(name)}`))
+  const old = new Map(ruleFiles.map(name => [name, fs.existsSync(path.join(rulesDir, name)) ? fs.readFileSync(path.join(rulesDir, name)) : null]))
+  try {
+    for (const [name, bytes] of next) {
+      const target = path.join(rulesDir, name)
+      const temp = `${target}.${process.pid}.tmp`
+      fs.writeFileSync(temp, bytes, { flag: 'w' }); fs.renameSync(temp, target)
+    }
+    const result = await run(mihomo, ['-t', '-d', root, '-f', configFile], '', 20000)
+    if (result.code !== 0) throw new Error(`规则校验失败：${(result.stderr || result.stdout).trim().slice(-500)}`)
+  } catch (error) {
+    for (const [name, bytes] of old) {
+      const target = path.join(rulesDir, name)
+      if (bytes) fs.writeFileSync(target, bytes)
+      else { try { fs.unlinkSync(target) } catch {} }
+    }
+    throw error
+  }
+  return { files: ruleFiles.length, bytes: [...next.values()].reduce((sum, value) => sum + value.length, 0) }
 }
 
 function reg(args) {
@@ -227,7 +297,8 @@ async function state() {
     engineOwned: Boolean(engine && !engine.killed),
     statsRunning: Boolean(stats && !stats.killed),
     autostart: Boolean(settings.autostart),
-    reportAvailable: fs.existsSync(reportFile)
+    reportAvailable: fs.existsSync(reportFile),
+    network: readNetwork()
   }
 }
 
@@ -239,10 +310,14 @@ async function handle(request, response) {
     if (request.method === 'GET' && url.pathname === '/api/state') { sendJson(response, 200, await state()); return }
     if (request.method === 'GET' && url.pathname === '/api/config') { sendJson(response, 200, { content: fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : '' }); return }
     if (request.method === 'GET' && url.pathname === '/api/report') { sendJson(response, 200, fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, 'utf8')) : null); return }
+    if (request.method === 'GET' && url.pathname === '/api/network') { sendJson(response, 200, readNetwork()); return }
     const body = request.method === 'POST' ? JSON.parse(await readBody(request) || '{}') : null
     if (request.method === 'POST' && url.pathname === '/api/config') { await writeConfig(body.content); sendJson(response, 200, { ok: true }); return }
     if (request.method === 'POST' && url.pathname === '/api/import') { sendJson(response, 200, { ok: true, message: await runImport(body.mode, body.kind, body.data, body.allowHttp === true) }); return }
+    if (request.method === 'POST' && url.pathname === '/api/egress/parse') { const { parseEgress } = require(importScript); sendJson(response, 200, { value: parseEgress(body) }); return }
     if (request.method === 'POST' && url.pathname === '/api/egress') { sendJson(response, 200, { ok: true, message: await saveEgress(body) }); return }
+    if (request.method === 'POST' && url.pathname === '/api/network') { sendJson(response, 200, { ok: true, network: await saveNetwork(body), state: await state() }); return }
+    if (request.method === 'POST' && url.pathname === '/api/rules/update') { sendJson(response, 200, { ok: true, result: await updateRules() }); return }
     if (request.method === 'POST' && url.pathname === '/api/engine') { const ok = body.enabled ? await startEngine() : await stopEngine(); sendJson(response, 200, { ok, state: await state() }); return }
     if (request.method === 'POST' && url.pathname === '/api/setting') {
       const settings = loadSettings()
