@@ -2,6 +2,7 @@
 
 use std::env;
 use std::ffi::OsStr;
+use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -24,6 +25,12 @@ fn show_error(message: &str) {
     unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10); }
 }
 
+fn tail(value: &str) -> String {
+    let lines: Vec<&str> = value.lines().filter(|line| !line.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(8);
+    lines[start..].join("\n")
+}
+
 fn main() {
     let root: PathBuf = match env::current_exe().ok().and_then(|path| path.parent().map(PathBuf::from)) {
         Some(path) => path,
@@ -37,10 +44,22 @@ fn main() {
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
         .arg(script)
         .arg(action)
-        .status();
+        .output();
     match result {
-        Ok(status) if status.success() => {}
-        Ok(status) => show_error(&format!("启动器退出，代码 {}。请使用 Mihomo.cmd 查看详细错误。", status.code().unwrap_or(-1))),
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let log = format!("[stdout]\n{stdout}\n[stderr]\n{stderr}");
+            let log_path = root.join("launcher.log");
+            let _ = fs::write(&log_path, &log);
+            let detail = tail(&format!("{stdout}\n{stderr}"));
+            let code = output.status.code().unwrap_or(-1);
+            show_error(&format!(
+                "启动器退出，代码 {code}。\n\n{detail}\n\n详细日志：{}",
+                log_path.display()
+            ));
+        }
         Err(error) => show_error(&format!("无法启动控制中心：{error}")),
     }
 }
