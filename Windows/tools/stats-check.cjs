@@ -13,11 +13,13 @@ const ledger = new TrafficLedger()
 ledger.sample({ connections: [
   { id: 'a', metadata: { host: 'chatgpt.com' }, chains: ['VPN 节点', 'ISP'], download: 100, upload: 20, rule: 'MATCH' },
   { id: 'b', metadata: { host: 'api.openai.com' }, download: 10, upload: 3, rule: 'DOMAIN-SUFFIX', rulePayload: 'openai.com' },
-  { id: 'ip', metadata: { host: '192.0.2.1' }, download: 999, upload: 999, rule: 'MATCH' }
+  { id: 'ip', metadata: { host: '192.0.2.1', sniffHost: 'https://invalid.example/path' }, download: 999, upload: 999, rule: 'MATCH' },
+  { id: 'sniff', metadata: { host: '', sniffHost: 'IPv4.icanhazip.com.' }, download: 5, rule: 'RuleSet', chains: ['ISP'] }
 ] })
 ledger.sample({ connections: [
   { id: 'a', metadata: { host: 'chatgpt.com' }, download: 150, upload: 25, rule: 'MATCH' },
-  { id: 'b', metadata: { host: 'api.openai.com' }, download: 30, upload: 8, rule: 'DOMAIN-SUFFIX', rulePayload: 'openai.com' }
+  { id: 'b', metadata: { host: 'api.openai.com', sniffHost: 'other.example' }, download: 30, upload: 8, rule: 'DOMAIN-SUFFIX', rulePayload: 'openai.com' },
+  { id: 'sniff', metadata: { host: '192.0.2.2', sniffHost: 'ipv4.icanhazip.com' }, download: 35, rule: 'RuleSet', chains: ['ISP'] }
 ] })
 const report = ledger.report()
 const chatgpt = report.domains.find(domain => domain.host === 'chatgpt.com')
@@ -27,4 +29,7 @@ assert.deepEqual([api.download, api.upload, api.unmatchedConnections], [20, 5, 0
 assert.deepEqual(report.unmatched.map(domain => domain.host), ['chatgpt.com'])
 assert.equal(report.domains.some(domain => domain.host === '192.0.2.1'), false)
 assert.equal(chatgpt.routes.some(route => route.route === 'VPN 节点 -> ISP'), true)
+const sniffed = report.domains.find(domain => domain.host === 'ipv4.icanhazip.com')
+assert.deepEqual([sniffed.connections, sniffed.download, sniffed.routes[0].route], [1, 30, 'ISP'])
+assert.equal(report.domains.length, 3)
 console.log('PASS: traffic stats aggregation, unmatched rules, domain filtering and no auto rule changes')

@@ -150,8 +150,9 @@ async function test() {
     sock.once('data', () => {
       sock.write(Buffer.from([5,0]))
       sock.once('data', b => {
-        if (b[0]!==5 || b[3]!==3) return sock.destroy()
-        seen.push(b.subarray(5,5+b[4]).toString()+':'+b.readUInt16BE(5+b[4]))
+        if (b[0]!==5 || ![1,3].includes(b[3])) return sock.destroy()
+        const address=b[3]===1 ? b.subarray(4,8).join('.') : b.subarray(5,5+b[4]).toString()
+        seen.push(address+':'+b.readUInt16BE(b[3]===1 ? 8 : 5+b[4]))
         sock.once('data',()=>sock.end('ISP'))
         sock.write(Buffer.from([5,0,0,1,127,0,0,1,1,1]))
       })
@@ -185,7 +186,7 @@ async function test() {
     fs.mkdirSync(path.join(sandbox,'zashboard'))
     fs.cpSync(path.join(root,'zashboard','dist'),path.join(sandbox,'zashboard','dist'),{recursive:true})
     assert.equal(spawnSync(path.join(root,'mihomo.exe'),['-t','-d',sandbox,'-f','-'],{input:ordinary,windowsHide:true,timeout:10000}).status,0)
-    const cfg = {mode:'rule','allow-lan':false,'bind-address':host,'mixed-port':mixed,
+    const cfg = {mode:'rule','allow-lan':false,'bind-address':host,'mixed-port':mixed,sniffer:fixture.sniffer,
       'external-controller':host+':'+api, 'external-ui':c['external-ui'],secret:key,
       'geo-auto-update':false, profile:{'store-selected':false}, proxies:c.proxies,
       'proxy-groups':c['proxy-groups'],'rule-providers':c['rule-providers'],rules:c.rules.map(r=>r==='GEOIP,CN,DIRECT'?r+',no-resolve':r),hosts:{'chatgpt.com.example.org':'192.0.2.2'}}
@@ -207,15 +208,16 @@ async function test() {
     const {providers} = await (await request('/providers/rules')).json()
     for(const id of Object.keys(c['rule-providers']))assert.ok(providers[id].ruleCount>0)
     const choose=async (name,target)=>assert.equal((await request('/proxies/'+encodeURIComponent(name),{method:'PUT',body:JSON.stringify({name:target})})).status,204)
-    async function probe(domain,expected) {
+    async function probe(domain,expected,dstPort=443,payload='ping') {
       seen.length=0
       const s=net.connect(mixed,host)
       s.setTimeout(6000,()=>s.destroy(new Error('timeout')))
-      s.write('CONNECT '+domain+':443 HTTP/1.1\r\nHost: '+domain+':443\r\n\r\n')
+      const dest=domain+':'+dstPort
+      s.write('CONNECT '+dest+' HTTP/1.1\r\nHost: '+dest+'\r\n\r\n')
       let data='', sent=false
-      try {for await (const b of s) {data+=b.toString();if(!sent && data.includes('\r\n\r\n')){sent=true;s.write('ping')}if(data.endsWith('ISP')||data.endsWith('VPN'))break}}
+      try {for await (const b of s) {data+=b.toString();if(!sent && data.includes('\r\n\r\n')){sent=true;s.write(payload)}if(data.endsWith('ISP')||data.endsWith('VPN'))break}}
       catch(e){if(expected!=='blocked' || e.code!=='ECONNRESET')throw e}
-      const target=(cfg.hosts[domain]||domain)+':443'
+      const target=(cfg.hosts[domain]||domain)+':'+dstPort
       if (expected!=='blocked' && !data.endsWith(expected))console.log('Unexpected mock response',domain,seen,data.length)
       if(expected==='blocked'){
         assert.ok(!/VPN|ISP/.test(data) && seen.length && seen.every(d=>d==='192.0.2.1:1080'))
@@ -231,6 +233,8 @@ async function test() {
     await probe('gemini.google.com','ISP')
     await choose('OpenAI / ChatGPT',ai)
     await choose(ai,vpn)
+    // The Host header selects ISP while SOCKS5 still receives the original IP.
+    await probe('192.0.2.25','ISP',80,'GET / HTTP/1.1\r\nHost: ippure.com\r\n\r\n')
     await probe('ippure.com','ISP')
     await probe('www.ippure.com','ISP')
     await probe('chatgpt.com','VPN')
@@ -239,7 +243,7 @@ async function test() {
     await probe('ippure.com','blocked')
     await probe('chatgpt.com','blocked')
     await probe('downloads.chatgpt.com','VPN')
-    console.log('PASS: import, egress settings, dashboard, auth, three rule sets, AI, downloads, service selection and ISP outage')
+    console.log('PASS: import, egress settings, dashboard, auth, sniffed domain routing, AI, downloads, service selection and ISP outage')
   } finally {
     if(core && core.exitCode===null && !core.signalCode){const done=once(core,'close');core.kill();await done}
     vpnMock.close()

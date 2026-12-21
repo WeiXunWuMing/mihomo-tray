@@ -64,7 +64,7 @@ class TrafficLedger {
     this.updatedAt = new Date().toISOString()
     for (const connection of connections) {
       const metadata = connection?.metadata || {}
-      const host = normalizeHost(metadata.host)
+      const host = normalizeHost(metadata.host) || normalizeHost(metadata.sniffHost)
       if (!host) continue
       const key = connectionKey(connection, host)
       const download = numberValue(connection.download ?? connection.downloadTotal)
