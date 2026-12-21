@@ -1,4 +1,18 @@
-# 仅适用于已有 ISP 出口的配置。将下面两条规则放在现有 rules 列表开头。
+# IPPure 首页及其出口检测。每个条件紧跟拒绝保护。
 rules:
   - DOMAIN-SUFFIX,ippure.com,ISP
   - DOMAIN-SUFFIX,ippure.com,REJECT
+  # My IP 同时查询自动、IPv4 和 IPv6 三个地址。
+  - DOMAIN,icanhazip.com,ISP
+  - DOMAIN,icanhazip.com,REJECT
+  - DOMAIN,ipv4.icanhazip.com,ISP
+  - DOMAIN,ipv4.icanhazip.com,REJECT
+  - DOMAIN,ipv6.icanhazip.com,ISP
+  - DOMAIN,ipv6.icanhazip.com,REJECT
+  # 其他出口比对与 IPPure 检测接口。
+  - DOMAIN,myip.ipip.net,ISP
+  - DOMAIN,myip.ipip.net,REJECT
+  - DOMAIN,cf.999831.xyz,ISP
+  - DOMAIN,cf.999831.xyz,REJECT
+  - DOMAIN,api.123169.xyz,ISP
+  - DOMAIN,api.123169.xyz,REJECT
