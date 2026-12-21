@@ -26,7 +26,8 @@ async function testPanel() {
   const fetch = async url => {
     const endpoint = new URL(url).pathname
     calls.push(endpoint)
-    return { ok:true, json:async () => endpoint === '/api/state' ? { saved } : { changed:[] } }
+    return { ok:true, json:async () => endpoint === '/api/state' ? { saved, routeUpdates:true } :
+      calls.length === 2 ? { changed:[] } : { changed:['ippure.com → ISP'], checkId:'mock' } }
   }
   require('node:vm').runInNewContext(panelExtension, {
     URL, fetch, location:{href:'http://127.0.0.1:19091/?mihomoToken=mock'}, window:{addEventListener(){}},
@@ -50,6 +51,9 @@ async function testPanel() {
   await get('[data-rules-check]').onclick()
   assert.deepEqual(calls,['/api/state','/api/rules/check'])
   assert.equal(get('[data-rules-update]').disabled,true)
+  await get('[data-rules-check]').onclick()
+  assert.match(get('[data-rules-status]').textContent,/ippure.com → ISP/)
+  assert.equal(get('[data-rules-update]').disabled,false)
 }
 
 async function test() {
@@ -75,7 +79,7 @@ async function test() {
   for(const p of (c.proxies||[]).filter(p=>p['dialer-proxy'])) assert.equal(p['dialer-proxy'], first)
   for(const g of [first, download]) assert.ok(group(g).proxies.every(n=>n===vpn || vpns.includes(n)))
   assert.ok(!JSON.stringify(c).includes('127.0.0.1:789'))
-  assert.ok(Object.values(c['rule-providers']).every(p=>p.type==='file'))
+  assert.ok(Object.entries(c['rule-providers']).every(([id,p])=>p.type==='file' || (id.startsWith('kit-') && p.type==='inline')))
   const ruleIndex=name=>c.rules.findIndex(r=>r.startsWith(name))
   const d=ruleIndex('RULE-SET,download,'), de=ruleIndex('RULE-SET,download-extra,'), gd=ruleIndex('RULE-SET,game-download,'), aiRule=ruleIndex('DOMAIN-SUFFIX,openai.com,')
   assert.ok(d>=0 && de>d && gd>de && aiRule>gd)
@@ -166,6 +170,17 @@ async function test() {
     for(const n of [first,download]) group(n).proxies = [vpn,fake.name]
     group(ai).proxies=['ISP',vpn]
     for(const g of c['proxy-groups'].slice(4)) if(g.proxies.includes(ai)) g.proxies=[ai,vpn,'ISP']
+    const {mergeRoutes}=require('./routes.cjs')
+    const source={'isp.yaml':'rules:\n  - DOMAIN-SUFFIX,ippure.com,ISP\n  - DOMAIN-SUFFIX,ippure.com,REJECT'}
+    const next=mergeRoutes(yaml.stringify(c),source)
+    assert.deepEqual(next.changed,['ippure.com → ISP'])
+    assert.deepEqual(mergeRoutes(next.content,source).changed,[])
+    Object.assign(c,yaml.parse(next.content))
+    const detached=structuredClone(c)
+    setExit(detached,{name:'ISP',type:'remove'})
+    assert.ok(!detached.rules.includes('RULE-SET,kit-isp,ISP') && detached.rules.includes('RULE-SET,kit-isp,REJECT'))
+    setExit(detached,{...land,name:'ISP'})
+    assert.deepEqual(detached.rules,c.rules)
     for(const f of ['rules','geosite.dat','geoip.metadb']) fs.cpSync(path.join(root,f),path.join(sandbox,f),{recursive:true})
     fs.mkdirSync(path.join(sandbox,'zashboard'))
     fs.cpSync(path.join(root,'zashboard','dist'),path.join(sandbox,'zashboard','dist'),{recursive:true})
@@ -215,7 +230,13 @@ async function test() {
     await probe('chatgpt.com','VPN')
     await probe('gemini.google.com','ISP')
     await choose('OpenAI / ChatGPT',ai)
+    await choose(ai,vpn)
+    await probe('ippure.com','ISP')
+    await probe('www.ippure.com','ISP')
+    await probe('chatgpt.com','VPN')
+    await choose(ai,'ISP')
     blocked=true
+    await probe('ippure.com','blocked')
     await probe('chatgpt.com','blocked')
     await probe('downloads.chatgpt.com','VPN')
     console.log('PASS: import, egress settings, dashboard, auth, three rule sets, AI, downloads, service selection and ISP outage')

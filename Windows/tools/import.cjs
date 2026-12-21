@@ -107,7 +107,10 @@ function decodeCredential(value) {
 }
 function parseEgress(value) {
   if (!value || typeof value !== 'object') throw new Error('代理配置为空')
-  if (value.type === 'remove') return {name:value.name, type:'remove'}
+  if (value.type === 'remove') {
+    check(['ISP','住宅'].includes(value.name),'无效的代理名称')
+    return {name:value.name, type:'remove'}
+  }
   let p = value
   const raw = typeof value.raw === 'string' ? value.raw.trim() : ''
   if (raw) {
@@ -152,6 +155,7 @@ function setExit(c,value) {
     c.proxies.unshift({name:p.name,type:p.type,server:p.server,port:p.port,username:p.username,password:p.password,udp:false,'dialer-proxy':pre.name})
   }
   const out=c.proxies.filter(x=>x['dialer-proxy'] && !x.server.endsWith('.invalid')).map(x=>x.name)
+  require('./routes.cjs').syncExit(c,p.name,out.includes(p.name))
   const order=[...new Set([...ai.proxies.filter(n=>out.includes(n)),...out])]
   ai.proxies=[...order,vpn.name]
   for (const g of c['proxy-groups'].slice(4))if(g.proxies.includes(ai.name))g.proxies=[ai.name,vpn.name,...order]

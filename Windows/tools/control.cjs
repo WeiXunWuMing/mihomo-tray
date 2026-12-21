@@ -5,9 +5,11 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const http = require('node:http')
+const https = require('node:https')
 const crypto = require('node:crypto')
 const { spawn, spawnSync } = require('node:child_process')
 const yaml = require('yaml')
+const routes = require('./routes.cjs')
 
 const root = path.dirname(__dirname)
 const privateDir = path.join(root, 'private')
@@ -121,14 +123,17 @@ async function requireStopped() {
   if (await controllerAlive()) throw new Error('请先关闭代理服务，再修改订阅或配置')
 }
 
-async function writeConfig(content) {
+async function writeConfig(content, expected) {
   if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > maxBody) throw new Error('配置内容超过 4 MiB')
   await requireStopped()
   const result = await run(mihomo, ['-t', '-d', root, '-f', '-'], content, 20000)
-  if (result.code !== 0) throw new Error(`内核校验失败：${(result.stderr || result.stdout).trim().slice(-500)}`)
+  if (result.code !== 0) throw new Error(expected ? '分流规则校验失败，已保留原配置' : `内核校验失败：${(result.stderr || result.stdout).trim().slice(-500)}`)
+  if (expected && fs.readFileSync(configFile, 'utf8') !== expected) throw new Error('本地配置已更改，请重新检查')
   const temp = path.join(privateDir, `config-${crypto.randomUUID()}.tmp`)
-  fs.writeFileSync(temp, content, { flag: 'wx' })
-  fs.renameSync(temp, configFile)
+  try {
+    fs.writeFileSync(temp, content, { flag: 'wx' })
+    fs.renameSync(temp, configFile)
+  } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp) }
 }
 
 async function runImport(mode, kind, data, allowHttp = false) {
@@ -199,28 +204,35 @@ async function saveNetwork(value) {
   return readNetwork()
 }
 
-function fetchRule(address) {
+function fetchRule(name, agent) {
   return new Promise((resolve, reject) => {
-    const u = new URL(address)
+    const u = new URL(ruleBase + name)
     if (u.protocol !== 'https:' || u.hostname !== 'raw.githubusercontent.com') return reject(new Error('规则地址不受信任'))
     const headers = { Accept: 'text/plain', 'User-Agent': 'mihomo-tray-rules' }
-    const req = require('node:https').get(u, { agent: false, rejectUnauthorized: true, headers, signal: AbortSignal.timeout(15000) }, response => {
-      if (response.statusCode !== 200) { response.resume(); reject(new Error(`GitHub 规则返回 HTTP ${response.statusCode}`)); return }
+    const req = https.get(u, { agent, rejectUnauthorized: true, headers, signal: AbortSignal.timeout(15000) }, response => {
+      if (response.statusCode === 404 && ['residential.yaml', 'ai.yaml'].includes(name)) { response.resume(); resolve(null); return }
+      if (response.statusCode !== 200) { response.resume(); reject(new Error(`GitHub ${name} 返回 HTTP ${response.statusCode}`)); return }
       const chunks = []; let size = 0
       response.on('data', chunk => { size += chunk.length; if (size > 4 * 1024 * 1024) response.destroy(new Error('规则文件超过 4 MiB')); else chunks.push(chunk) })
       response.on('error', reject)
       response.on('end', () => resolve(Buffer.concat(chunks)))
     })
-    req.on('error', error => reject(error.code === 'ABORT_ERR' ? new Error('连接 GitHub 超时') : error))
+    req.on('error', error => reject(error.code === 'ABORT_ERR' ? new Error('下载 ' + name + ' 超时') : error))
   })
 }
 
 async function checkRules() {
   pendingRules = null
-  const remote = await Promise.all(ruleFiles.map(name => fetchRule(ruleBase + name)))
+  const files = [...ruleFiles, ...routes.files]
+  const proxyEnv = await controllerAlive() ? { HTTPS_PROXY: 'http://127.0.0.1:' + readNetwork().port } : undefined
+  const agent = new https.Agent({ proxyEnv, keepAlive: true, maxSockets: 3 })
+  const remote = {}
+  try {
+    await Promise.all(files.map(async name => { remote[name] = await fetchRule(name, agent) }))
+  } finally { agent.destroy() }
   const changes = []
-  for (const [index, name] of ruleFiles.entries()) {
-    const bytes = remote[index]
+  for (const name of ruleFiles) {
+    const bytes = remote[name]
     if (!bytes.length) throw new Error('下载的规则文件为空，请稍后重试')
     const target = path.join(rulesDir, name)
     const old = fs.existsSync(target) ? fs.readFileSync(target) : null
@@ -228,16 +240,23 @@ async function checkRules() {
       changes.push({ name, target, old, bytes })
     }
   }
-  // Apply only the files from this check, even if the remote branch changes meanwhile.
-  pendingRules = changes.length ? { id: crypto.randomUUID(), changes } : null
-  return { changed: changes.map(item => item.name), updateAvailable: changes.length > 0, checkId: pendingRules?.id }
+  const current = fs.readFileSync(configFile, 'utf8')
+  const plan = routes.mergeRoutes(current, remote)
+  const changed = [...changes.map(item => item.name), ...plan.changed]
+  // Bind the update to this config without caching its credentials.
+  const hash = crypto.createHash('sha256').update(current).digest('hex')
+  pendingRules = changed.length ? { id: crypto.randomUUID(), changes, remote, hash } : null
+  return { changed, skipped: plan.skipped, updateAvailable: changed.length > 0, checkId: pendingRules?.id }
 }
 
 async function updateRules(checkId) {
   await requireStopped()
   if (!pendingRules || pendingRules.id !== checkId) throw new Error('请重新检查规则更新')
-  const { changes } = pendingRules
+  const { changes, remote, hash } = pendingRules
   pendingRules = null
+  const current = fs.readFileSync(configFile, 'utf8')
+  if (crypto.createHash('sha256').update(current).digest('hex') !== hash) throw new Error('本地配置已更改，请重新检查')
+  const plan = routes.mergeRoutes(current, remote)
   for (const { target, old } of changes) {
     if (old ? !fs.existsSync(target) || !fs.readFileSync(target).equals(old) : fs.existsSync(target)) {
       throw new Error('本地规则已更改，请重新检查')
@@ -249,8 +268,11 @@ async function updateRules(checkId) {
       const temp = `${target}.${process.pid}.tmp`
       fs.writeFileSync(temp, bytes, { flag: 'w' }); fs.renameSync(temp, target)
     }
-    const result = await run(mihomo, ['-t', '-d', root, '-f', configFile], '', 20000)
-    if (result.code !== 0) throw new Error(`规则校验失败：${(result.stderr || result.stdout).trim().slice(-500)}`)
+    if (plan.changed.length) await writeConfig(plan.content, current)
+    else {
+      const result = await run(mihomo, ['-t', '-d', root, '-f', configFile], '', 20000)
+      if (result.code !== 0) throw new Error('下载规则校验失败，已恢复原文件')
+    }
   } catch (error) {
     for (const { target, old } of changes) {
       if (old) fs.writeFileSync(target, old)
@@ -258,7 +280,7 @@ async function updateRules(checkId) {
     }
     throw error
   }
-  return { files: changes.length, bytes: changes.reduce((sum, item) => sum + item.bytes.length, 0) }
+  return { files: changes.length + plan.changed.length }
 }
 
 async function createShortcut() {
@@ -358,6 +380,7 @@ async function state() {
   const settings = loadSettings()
   return {
     configured: fs.existsSync(configFile),
+    routeUpdates: true,
     engineRunning: Boolean(engine && !engine.killed) || await controllerAlive(),
     engineOwned: Boolean(engine && !engine.killed),
     statsRunning: Boolean(stats && !stats.killed),
