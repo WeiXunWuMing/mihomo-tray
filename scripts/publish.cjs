@@ -30,7 +30,7 @@ function request(method,route,body,name) {
   }
   return new Promise((resolve,reject)=>{
     const req=https.request({hostname:name?'uploads.github.com':'api.github.com',method,path:route,headers,agent,
-      signal:AbortSignal.timeout(300000)},res=>{
+      signal:AbortSignal.timeout(name?3600000:60000)},res=>{
       const data=[]
       res.on('error',reject)
       res.on('data',b=>data.push(b))
@@ -40,7 +40,18 @@ function request(method,route,body,name) {
       })
     })
     req.on('error',reject)
-    req.end(data)
+    req.setTimeout(120000,()=>req.destroy(Error('GitHub connection stalled. Re-run publish.cjs to resume the draft.')))
+    if (!name) return req.end(data)
+    let sent=0
+    function writeNext() {
+      if(req.destroyed) return
+      if(sent>=data.length) return req.end()
+      const block=data.subarray(sent,sent+256*1024)
+      if(sent%(4*1024*1024)===0) console.log(name+' '+Math.floor(100*sent/data.length)+'%')
+      sent+=block.length
+      req.write(block,writeNext)
+    }
+    writeNext()
   })
 }
 async function publish(){
