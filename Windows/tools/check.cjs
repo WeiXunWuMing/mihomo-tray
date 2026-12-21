@@ -54,6 +54,22 @@ async function testPanel() {
   await get('[data-rules-check]').onclick()
   assert.match(get('[data-rules-status]').textContent,/ippure.com → ISP/)
   assert.equal(get('[data-rules-update]').disabled,false)
+  assert.equal(get('[data-install-software]').disabled,true)
+  assert.equal(get('[data-install-core]').disabled,true)
+  const before = { app:{version:'R10'},launcher:{version:'R10'},mihomo:{version:'1'},zashboard:{version:'2'} }
+  const update = { local:before, remote:{app:{version:'R11'}}, available:{software:['app'],core:[]}, id:'test',notes:'UI' }
+  const vm = { URL, location:{href:'http://127.0.0.1:19091/?mihomoToken=mock'}, window:{addEventListener(){},confirm:()=>false},
+    document:{createElement:get, getElementById(){}, head:parent, body:parent},
+    fetch: async url => ({ok:true,json:async()=>({updates:url.endsWith('check') ? update : {local:before,available:{}}})}) }
+  require('node:vm').runInNewContext(panelExtension,vm)
+  get('mihomo-control-entry').onclick()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(get('[data-install-software]').disabled,true)
+  await get('[data-update-check]').onclick()
+  assert.match(get('[data-versions-software]').textContent,/R10 → R11/)
+  assert.equal(get('[data-install-software]').disabled,false)
+  assert.equal(get('[data-install-core]').disabled,true)
+  await get('[data-install-software]').onclick()
 }
 
 async function test() {

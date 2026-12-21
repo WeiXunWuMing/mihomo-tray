@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
@@ -13,12 +13,12 @@
 <main class="page">
   <div class="eyebrow">MIHOMO CONTROL CENTER</div>
   <div class="title">从安装到 AI 双跳，只需要这一条流程</div>
-  <p class="lead">第一次使用先导入自己的 WMSXWD 订阅，再在 Zashboard 右下角“设置”里填写 ISP 或住宅代理。两类代理都可以不填，未配置时只使用 VPN 节点。</p>
+  <p class="lead">第一次使用先导入自己的 Clash 或 WMSXWD 订阅，再在 Zashboard 右下角“设置”里填写 ISP 或住宅代理。两类代理都可以不填，未配置时只使用 VPN 节点。</p>
   <section class="flow">
     <article class="step"><span class="num">1</span><h3>解压安装包</h3><p>放到自己的本地 NTFS 文件夹。不要放在网盘或公共目录。</p></article>
       <article class="step"><span class="num">2</span><h3>启动并打开面板</h3><p>双击 MihomoLauncher.exe。它会静默启动内核并自动打开 Zashboard，首次还会在桌面创建 Zashboard - Mihomo 快捷方式。</p></article>
-    <article class="step"><span class="num">3</span><h3>确认代理服务</h3><p>代理服务开启后自动把 Windows 系统代理指向 127.0.0.1:17901。</p></article>
-    <article class="step"><span class="num">4</span><h3>导入订阅</h3><p>设置 → 订阅导入 → 选择 WMSXWD 专用订阅 → 粘贴 HTTPS 地址 → 导入。</p></article>
+    <article class="step"><span class="num">3</span><h3>确认代理服务</h3><p>代理服务开启后自动把 Windows 系统代理指向本机端口，默认是 17901。</p></article>
+    <article class="step"><span class="num">4</span><h3>导入订阅</h3><p>设置 → 订阅导入 → 选择对应的订阅类型 → 粘贴 HTTPS 地址 → 导入。</p></article>
     <article class="step"><span class="num">5</span><h3>填写二跳代理</h3><p>设置 → ISP / 住宅代理 → 填四项信息 → 选择 HTTP 或 SOCKS5 → 保存。</p></article>
   </section>
   <section class="section">
@@ -28,7 +28,7 @@
     </article>
     <article class="card">
       <h2>换订阅的顺序</h2>
-      <div class="settings"><div class="setting"><strong>1. 关闭代理服务</strong><span>先停止当前内核，避免配置被占用。</span></div><div class="setting"><strong>2. 导入新订阅</strong><span>导入成功后先经过 Mihomo 校验，失败会保留旧配置。</span></div><div class="setting"><strong>3. 重新启动</strong><span>启动后确认节点选择和 AI 链路。</span></div><div class="setting"><strong>4. 再开系统接入</strong><span>需要全局使用时开启代理服务，系统代理会指向 127.0.0.1:17901。</span></div></div>
+      <div class="settings"><div class="setting"><strong>1. 关闭代理服务</strong><span>先停止当前内核，避免配置被占用。</span></div><div class="setting"><strong>2. 导入新订阅</strong><span>导入成功后先经过 Mihomo 校验，失败会保留旧配置。</span></div><div class="setting"><strong>3. 重新启动</strong><span>启动后确认节点选择和 AI 链路。</span></div><div class="setting"><strong>4. 确认系统代理</strong><span>开启服务后 Windows 系统代理会跟随设置的端口。</span></div></div>
     </article>
   </section>
   <section class="section">

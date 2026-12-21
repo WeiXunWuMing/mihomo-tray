@@ -20,6 +20,7 @@
   }
   let sessionSaved = false
   try { sessionStorage.setItem(sessionKey, JSON.stringify(fromQuery)); sessionSaved = true } catch {}
+  if (fromQuery.helper !== 'http://127.0.0.1:19092') return
   const helper = fromQuery.helper
   const token = fromQuery.token
   const cleanUrl = new URL(location.href)
@@ -105,6 +106,7 @@
     }
     root.querySelector('.mi-engine-note').textContent = state.engineRunning ? `代理服务正在运行，Windows 系统代理已指向 127.0.0.1:${state.network?.port || 17901}。配置修改需要先关闭代理。` : '代理服务已停止，可以导入订阅或保存配置。'
     root.querySelector('[data-config-save]').disabled = state.engineRunning
+    versions(mask)
     const saved = state.saved || {}
     const subscription = saved.subscription
     const subNode = root.querySelector('[data-saved-subscription]')
@@ -182,6 +184,67 @@
       } finally { checkId = null; check.disabled = false }
     }
   }
+  const componentNames = { app:'控制中心', launcher:'启动器', mihomo:'Mihomo', zashboard:'Zashboard' }
+  function versions(panel) {
+    const u = state.updates
+    const auto = panel.querySelector('[data-update-auto]')
+    auto.checked = !!u?.auto
+    auto.disabled = !u || u.busy
+    panel.querySelector('[data-update-check]').disabled = !u || u.busy
+    for (const channel of ['software','core']) {
+      const names = channel === 'software' ? ['app','launcher'] : ['mihomo','zashboard']
+      const changed = u?.available[channel] || []
+      const label = panel.querySelector('[data-versions-'+channel+']')
+      label.textContent = u ? names.map(k => componentNames[k]+' '+u.local[k].version+
+        (changed.includes(k) ? ' → '+u.remote[k].version : '')).join('   ·   ') : '请关闭统计和代理，再双击新版启动器'
+      const button = panel.querySelector('[data-install-'+channel+']')
+      button.disabled = !changed.length || !!u.busy
+      button.textContent = changed.length ? '更新'+changed.map(k => componentNames[k]).join('、') : '暂不可更新'
+    }
+    const hasUpdate = u && Object.values(u.available).some(list => list.length)
+    panel.querySelector('[data-update-status]').textContent = u?.busy ? '正在安装，请保持窗口打开' :
+      hasUpdate ? '更新说明\n'+u.notes : u?.note || (u?.id ? '已是最新版本' : '尚未检查软件版本')
+  }
+
+  function bindUpdates(panel) {
+    const note = panel.querySelector('[data-update-status]')
+    const auto = panel.querySelector('[data-update-auto]')
+    auto.onchange = async () => { await setting('checkUpdates', auto.checked); versions(panel) }
+    const check = panel.querySelector('[data-update-check]')
+    const button = name => panel.querySelector('[data-install-'+name+']')
+    const busy = () => { auto.disabled = check.disabled = button('software').disabled = button('core').disabled = true }
+    check.onclick = async () => {
+      busy()
+      note.textContent = '正在检查 GitHub 正式版本…'
+      try { state = await api('/api/update/check'); versions(panel) }
+      catch (e) { check.disabled = auto.disabled = false; note.textContent = '检查失败，请重试。'+e.message }
+    }
+    for (const channel of ['software','core']) button(channel).onclick = async () => {
+      const u = state.updates
+      const changed = u.available[channel]
+      if (!changed?.length || !window.confirm('将更新 '+changed.map(k=>componentNames[k]).join('、')+'。下载并校验后会短暂暂停代理，远程连接可能中断。未保存的表单会丢失。现在继续吗？')) return
+      busy()
+      note.textContent = '正在下载并验证签名和文件…'
+      try {
+        await api('/api/update/install', { method:'POST', body:JSON.stringify({channel, id:u.id, confirm:true}) })
+        note.textContent = '校验已通过，正在备份并重新启动…'
+        for (let i=0; i<100; i++) {
+          await new Promise(done=>setTimeout(done,1000))
+          const next = await api('/api/state', { signal:AbortSignal.timeout(2500) }).catch(()=>null)
+          if (!next?.updates || next.updates.busy) continue
+          state = next
+          versions(panel)
+          if (changed.every(k=>next.updates.local[k].sha === u.remote[k].sha)) {
+            note.textContent = '更新完成'+(next.engineRunning ? '，正在刷新面板' : '，请按需开启代理')
+            if (next.engineRunning) location.reload()
+          }
+          return
+        }
+        throw new Error('连接超时，请重新打开启动器核对版本')
+      } catch (e) { note.textContent = e.message; check.disabled = auto.disabled = false }
+    }
+  }
+
   function createModal() {
     mask = document.createElement('div'); mask.id = 'mihomo-control-mask'
     mask.innerHTML = `<div class="mihomo-control"><div class="mi-head"><div><h2>Mihomo 控制中心</h2><div class="mi-help">把常用操作放到这里，专业人员仍可直接编辑 config.yaml ${info('所有操作只连接本机 127.0.0.1，不会把控制接口暴露到局域网。')}</div></div><button class="mi-close">×</button></div><div class="mi-content"><div class="mi-status"></div>
@@ -215,6 +278,13 @@
       <div class="mi-card">
         <div class="mi-rules"><button class="mi-button" data-rules-check>检查规则更新</button><button class="mi-button primary" data-rules-update disabled>立即更新规则</button><span role="status" class="mi-help" data-rules-status>尚未检查</span></div>
         <div class="mi-help">在“全部 → 节点选择”中可选所有订阅节点。选中“WMSXWD 客户端”后，可在“节点组”内切换专用节点。</div>
+      </div>
+      <h3>软件更新 ${info('软件和内核按组件下载。签名校验完成后才会暂停代理，保留订阅、出口、端口和规则。启动检查不会自动安装。')}</h3>
+      <div class="mi-card">
+        <div class="mi-row"><button class="mi-button" data-update-check disabled>检查软件和内核更新</button><label class="mi-help"><input type="checkbox" data-update-auto disabled> 启动时自动检查</label></div>
+        <div class="mi-row"><span class="mi-help" style="flex:1" data-versions-software></span><button class="mi-button" data-install-software disabled>更新软件</button></div>
+        <div class="mi-row"><span class="mi-help" style="flex:1" data-versions-core></span><button class="mi-button" data-install-core disabled>更新内核与面板</button></div>
+        <div role="status" class="mi-help" style="white-space:pre-line" data-update-status>尚未检查软件版本</div>
       </div>
       <h3>config.yaml ${info('这里显示完整配置。保存前会用官方 Mihomo -t 校验，校验失败不会覆盖原文件。')}</h3><div class="mi-card"><textarea class="mi-textarea" data-config></textarea><div class="mi-row"><button class="mi-button" data-config-load>读取配置</button><button class="mi-button primary" data-config-save>校验并保存</button></div><div class="mi-help">保存后重新开启代理服务才会加载新配置。请勿把包含节点凭据的内容发送给他人。</div></div>
       <h3>流量统计</h3><div class="mi-card"><button class="mi-button" data-report>刷新统计</button><button class="mi-button mi-copy" data-report-copy disabled>一键复制</button><div class="mi-stat-grid" data-stat-grid><div class="mi-stat"><b>—</b><small>域名</small></div><div class="mi-stat"><b>—</b><small>未命中</small></div><div class="mi-stat"><b>—</b><small>采样次数</small></div></div><table class="mi-table"><thead><tr><th>域名</th><th>流量</th><th>连接</th><th>实际链路</th></tr></thead><tbody data-report-table><tr><td colspan="4">尚未读取报告</td></tr></tbody></table></div>
@@ -284,11 +354,24 @@
     mask.querySelector('[data-config-load]').onclick = async () => { try { mask.querySelector('[data-config]').value = (await api('/api/config')).content; message('配置已读取') } catch (error) { message(error.message, true) } }
     mask.querySelector('[data-config-save]').onclick = async () => { try { message('正在校验'); await api('/api/config', { method: 'POST', body: JSON.stringify({ content: mask.querySelector('[data-config]').value }) }); message('配置已校验并保存，重新启动代理后生效'); await refresh() } catch (error) { message(error.message, true) } }
     bindRuleButtons(mask)
+    bindUpdates(mask)
          let latestReport = null
      const copyReport = async () => { if (!latestReport) throw new Error('请先刷新统计'); const text = JSON.stringify(latestReport, null, 2); if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text); else { const box = document.createElement('textarea'); box.value = text; document.body.appendChild(box); box.select(); document.execCommand('copy'); box.remove() } message('统计报告已复制，可直接发给维护者') }
      mask.querySelector('[data-report-copy]').onclick = () => copyReport().catch(error => message(error.message, true))
      mask.querySelector('[data-report]').onclick = async () => { try { const report = await api('/api/report'); if (!report) throw new Error('还没有统计报告'); latestReport = report; const domains=Array.isArray(report.domains)?report.domains:[]; const unmatched=Array.isArray(report.unmatched)?report.unmatched:[]; const values=[domains.length,unmatched.length,report.samples||0]; mask.querySelectorAll('[data-stat-grid] b').forEach((node,i)=>node.textContent=values[i]); mask.querySelector('[data-report-copy]').disabled = false; const rows=domains.slice(0,30).map(item=>{ const route=(item.routes||[]).map(value=>value.route).slice(0,2).join(' → ') || '未识别'; return `<tr><td>${esc(item.host)}</td><td>${item.total||0} B</td><td>${item.connections||0}</td><td title="${esc(route)}">${esc(route)}</td></tr>` }).join(''); mask.querySelector('[data-report-table]').innerHTML=rows||'<tr><td colspan="4">没有发现未命中的域名</td></tr>'; message(`报告已读取，共${domains.length}个域名，未命中${unmatched.length}个，链路已记录`) } catch (error) { message(error.message, true) } }
-    refresh().catch(error => message(error.message, true))
+    const opened = mask
+    refresh().then(async () => {
+      if (opened !== mask || !state?.updates?.auto || state.updates.id) return
+      for (let i=0;i<6;i++) {
+        await new Promise(done=>setTimeout(done,5000))
+        if (opened !== mask || state.updates.id || opened.querySelector('[data-update-check]').disabled) return
+        const next = await api('/api/state')
+        if (opened !== mask) return
+        state = next
+        versions(opened)
+        if (next.updates.id || next.updates.note) return
+      }
+    }).catch(error => message(error.message, true))
   }
   entry.onclick = createModal
 })()

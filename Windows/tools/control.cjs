@@ -11,6 +11,7 @@ const { spawn, spawnSync } = require('node:child_process')
 const yaml = require('yaml')
 const routes = require('./routes.cjs')
 
+const updates = require('./updates.cjs')
 const root = path.dirname(__dirname)
 const privateDir = path.join(root, 'private')
 const configFile = path.join(privateDir, 'config.yaml')
@@ -376,11 +377,70 @@ function startStats() {
 
 function stopStats() { if (stats && !stats.killed) { stats.kill(); stats = null } }
 
+
+let updating = false, editing = 0, retired = false, checkInFlight
+let updateNote = ''
+function checkUpdates() {
+  if (!checkInFlight) checkInFlight = (async () => {
+    updateNote = ''
+    try { await updates.inspect(await controllerAlive() ? readNetwork().port : null) }
+    catch (e) { updateNote = '检查失败，请稍后重试'; throw new Error(updateNote) }
+    finally { checkInFlight = null }
+  })()
+  return checkInFlight
+}
+
+async function pauseOwned() {
+  const children = [stats, engine].filter(Boolean)
+  await Promise.all(children.map(p => new Promise((resolve, reject) => {
+    if (p.exitCode !== null || p.signalCode) return resolve()
+    p.once('exit', resolve)
+    if (!p.kill()) reject(new Error('无法暂停服务'))
+  })))
+}
+function replaceHelper(wasRunning) {
+  return new Promise((resolve, reject) => {
+    const next = spawn(node, [__filename, wasRunning ? '--resume' : '--idle'], {
+      cwd:root, detached:true, windowsHide:true, stdio:['ignore','ignore','ignore','ipc']
+    })
+    const timer = setTimeout(() => next.kill(), 45000)
+    const fail = () => { clearTimeout(timer); reject(new Error('新版控制中心启动失败')) }
+    next.once('error', fail)
+    next.once('exit', fail)
+    next.once('message', value => {
+      if (value !== 'ready') return
+      clearTimeout(timer)
+      next.removeListener('exit', fail)
+      next.disconnect()
+      next.unref()
+      retired = true
+      resolve()
+    })
+  })
+}
+
+async function applyUpdate(files, wasRunning) {
+  clearInterval(proxySyncTimer)
+  try {
+    await pauseOwned()
+    await new Promise(done => server.close(done))
+    await updates.install(files, () => replaceHelper(wasRunning))
+    process.exit(0)
+  } catch (e) {
+    updateNote = e.message.includes('回滚') ? e.message : '更新未完成，已取消'
+    if (!server.listening) server.listen(port, '127.0.0.1')
+    try { if (wasRunning) await startEngine() } catch { updateNote += '，请重新启动代理' }
+    proxySyncTimer = setInterval(syncSystemProxy, 1200)
+    updating = false
+  }
+}
+
 async function state() {
   const settings = loadSettings()
   return {
     configured: fs.existsSync(configFile),
     routeUpdates: true,
+    updates: { ...updates.status(), auto:!!settings.checkUpdates, note:updateNote, busy:updating },
     engineRunning: Boolean(engine && !engine.killed) || await controllerAlive(),
     engineOwned: Boolean(engine && !engine.killed),
     statsRunning: Boolean(stats && !stats.killed),
@@ -395,13 +455,33 @@ async function handle(request, response) {
   if (request.method === 'OPTIONS') { response.writeHead(204, { 'Access-Control-Allow-Origin': 'http://127.0.0.1:19091', 'Access-Control-Allow-Headers': 'Content-Type, X-Mihomo-Control-Token' }); response.end(); return }
   if (request.headers['x-mihomo-control-token'] !== token()) { sendJson(response, 401, { error: '未授权' }); return }
   const url = new URL(request.url, 'http://127.0.0.1')
+  const editingRequest = request.method === 'POST' && url.pathname !== '/api/update/install'
+  if (updating && url.pathname !== '/api/state') return sendJson(response, 409, {error:'更新中，请稍候'})
+  if (editingRequest) editing++
   try {
+    if (request.method === 'GET' && url.pathname === '/api/update/check') {
+      await checkUpdates()
+      return sendJson(response, 200, await state())
+    }
     if (request.method === 'GET' && url.pathname === '/api/state') { sendJson(response, 200, await state()); return }
     if (request.method === 'GET' && url.pathname === '/api/config') { sendJson(response, 200, { content: fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : '' }); return }
     if (request.method === 'GET' && url.pathname === '/api/report') { sendJson(response, 200, fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, 'utf8')) : null); return }
     if (request.method === 'GET' && url.pathname === '/api/network') { sendJson(response, 200, readNetwork()); return }
     if (request.method === 'GET' && url.pathname === '/api/rules/check') { sendJson(response, 200, await checkRules()); return }
     const body = request.method === 'POST' ? JSON.parse(await readBody(request) || '{}') : null
+    if (request.method === 'POST' && url.pathname === '/api/update/install') {
+      if (editing || updating || body.confirm !== true) throw new Error('请完成当前操作后确认更新')
+      updating = true
+      try {
+        const current = await state()
+        if (current.engineRunning && !current.engineOwned) throw new Error('请先关闭外部启动的内核')
+        const files = await updates.prepare(body.channel, body.id, current.engineRunning ? current.network.port : null)
+        if (response.destroyed || current.engineOwned !== Boolean(engine) || (!engine && await controllerAlive())) throw new Error('代理状态已变化，请重新检查')
+        response.once('finish', () => applyUpdate(files, current.engineOwned))
+        response.once('close', () => { if (!response.writableFinished) updating = false })
+        return sendJson(response, 202, {ok:true})
+      } catch (e) { updating = false; throw e }
+    }
     if (request.method === 'POST' && url.pathname === '/api/config') { await writeConfig(body.content); sendJson(response, 200, { ok: true }); return }
     if (request.method === 'POST' && url.pathname === '/api/import') { sendJson(response, 200, { ok: true, message: await runImport(body.mode, body.kind, body.data, body.allowHttp === true) }); return }
     if (request.method === 'POST' && url.pathname === '/api/egress/parse') { const { parseEgress } = require(importScript); sendJson(response, 200, { value: parseEgress(body) }); return }
@@ -413,33 +493,51 @@ async function handle(request, response) {
     if (request.method === 'POST' && url.pathname === '/api/setting') {
       const settings = loadSettings()
       if (body.name === 'autostart') setAutostart(Boolean(body.value), settings)
+      else if (body.name === 'checkUpdates') settings.checkUpdates = body.value === true
       else if (body.name === 'stats') { if (body.value) { if (!(await controllerAlive())) throw new Error('请先启动代理服务'); startStats() } else stopStats(); settings.statsEnabled = Boolean(body.value) }
       else throw new Error('设置项无效')
       saveSettings(settings); sendJson(response, 200, { ok: true, state: await state() }); return
     }
     sendJson(response, 404, { error: '未找到接口' })
   } catch (error) { sendJson(response, 400, { error: error.message || '操作失败' }) }
+  finally { if (editingRequest) editing-- }
 }
 
 ensurePrivate()
 const server = http.createServer((request, response) => handle(request, response))
-server.listen(port, '127.0.0.1', () => console.log(`Mihomo control bridge listening on 127.0.0.1:${port}`))
+server.listen(port, '127.0.0.1', async () => {
+  if (process.send) {
+    updating = true
+    try {
+      if (process.argv[2] === '--resume') await startEngine()
+      updateNote = '更新已完成'
+      updating = false
+      process.send('ready')
+    } catch {
+      await pauseOwned()
+      process.exit(1)
+    }
+  } else if (saved.checkUpdates) {
+    setTimeout(() => checkUpdates().catch(() => {}), 5000)
+  }
+})
 const saved = loadSettings()
 if (saved.statsEnabled) controllerAlive().then(alive => { if (alive) startStats() }).catch(() => {})
 let proxySyncBusy = false
 async function syncSystemProxy() {
-  if (proxySyncBusy) return
+  if (proxySyncBusy || updating) return
   proxySyncBusy = true
   try {
     const alive = await controllerAlive()
+    if (updating) return
     const settings = loadSettings()
     if (alive && !settings.systemProxyEnabled) { setSystemProxy(true, settings); saveSettings(settings) }
     if (!alive && settings.systemProxyEnabled) { setSystemProxy(false, settings); saveSettings(settings) }
   } catch {} finally { proxySyncBusy = false }
 }
-const proxySyncTimer = setInterval(syncSystemProxy, 1200)
+let proxySyncTimer = setInterval(syncSystemProxy, 1200)
 syncSystemProxy()
-function cleanup() { clearInterval(proxySyncTimer); const settings = loadSettings(); if (settings.systemProxyEnabled) { try { setSystemProxy(false, settings); saveSettings(settings) } catch {} }; stopStats(); if (engine) engine.kill(); server.close() }
+function cleanup() { if (retired) return; clearInterval(proxySyncTimer); const settings = loadSettings(); if (settings.systemProxyEnabled) { try { setSystemProxy(false, settings); saveSettings(settings) } catch {} }; stopStats(); if (engine) engine.kill(); server.close() }
 process.on('SIGINT', () => { cleanup(); process.exit(0) })
 process.on('SIGTERM', () => { cleanup(); process.exit(0) })
 process.on('exit', cleanup)
