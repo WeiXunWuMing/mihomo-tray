@@ -20,6 +20,8 @@ const reportFile = path.join(root, 'reports', 'traffic-stats.json')
 const importScript = path.join(__dirname, 'import.cjs')
 const statsScript = path.join(__dirname, 'stats.cjs')
 const rulesDir = path.join(root, 'rules')
+const rulesBaselineFile = path.join(rulesDir, '.revision')
+const profileStateFile = path.join(privateDir, 'profile-state.json')
 const mihomo = path.join(root, 'mihomo.exe')
 const node = process.execPath
 const port = Number(process.env.MIHOMO_HELPER_PORT || 19092)
@@ -53,7 +55,18 @@ function saveGithubToken(value) {
 }
 
 function readRulesState() {
-  try { return JSON.parse(fs.readFileSync(rulesStateFile, 'utf8')) } catch { return {} }
+  try { return JSON.parse(fs.readFileSync(rulesStateFile, 'utf8')) } catch {}
+  try { return { revision: fs.readFileSync(rulesBaselineFile, 'utf8').trim(), source: 'package' } } catch { return {} }
+}
+
+function saveProfileState(value) {
+  const temp = `${profileStateFile}.${process.pid}.tmp`
+  fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`)
+  fs.renameSync(temp, profileStateFile)
+}
+
+function readProfileState() {
+  try { return JSON.parse(fs.readFileSync(profileStateFile, 'utf8')) } catch { return {} }
 }
 
 function saveRulesState(revision) {
@@ -152,6 +165,7 @@ async function runImport(mode, kind, data, allowHttp = false) {
   if (allowHttp) args.push('--allow-http')
   const result = await run(node, args, data, 30000)
   if (result.code !== 0) throw new Error((result.stderr || result.stdout || '导入失败').trim().slice(-800))
+  saveProfileState({ ...readProfileState(), subscription: { kind, mode, savedAt: new Date().toISOString() } })
   return result.stdout.trim()
 }
 async function saveEgress(value) {
@@ -159,6 +173,11 @@ async function saveEgress(value) {
   if (!value || !['ISP', '住宅'].includes(value.name)) throw new Error('代理服务商名称无效')
   const result = await run(node, [importScript, 'exit'], JSON.stringify(value), 20000)
   if (result.code !== 0) throw new Error((result.stderr || result.stdout || '代理保存失败').trim().slice(-800))
+  const c = yaml.parse(fs.readFileSync(configFile, 'utf8')) || {}
+  const found = (c.proxies || []).find(item => item && item.name === value.name)
+  const profile = readProfileState()
+  profile.egress = { ...(profile.egress || {}), [value.name]: found ? { type: found.type, server: found.server, port: found.port, savedAt: new Date().toISOString() } : null }
+  saveProfileState(profile)
   return result.stdout.trim()
 }
 
@@ -174,6 +193,22 @@ function readNetwork() {
     autoRoute: c.tun?.['auto-route'] === true,
     autoDetectInterface: c.tun?.['auto-detect-interface'] === true
   }
+}
+
+function savedProfiles() {
+  if (!fs.existsSync(configFile)) return { subscription: null, egress: {}, aiDefault: [] }
+  const c = yaml.parse(fs.readFileSync(configFile, 'utf8')) || {}
+  const profile = readProfileState()
+  const egress = {}
+  for (const name of ['ISP', '\u4f4f\u5b85']) {
+    const item = (c.proxies || []).find(value => value && value.name === name)
+    if (item && item.server && Number.isInteger(Number(item.port))) egress[name] = { type: item.type || 'unknown', server: item.server, port: Number(item.port), configured: true }
+    else if (profile.egress?.[name]) egress[name] = { ...profile.egress[name], configured: true }
+  }
+  const nodes = (c.proxies || []).filter(item => item && item.name && !['ISP', '\u4f4f\u5b85'].includes(item.name)).length
+  const aiGroup = (c['proxy-groups'] || []).find(group => typeof group?.name === 'string' && /AI/.test(group.name) && Array.isArray(group.proxies) && group.proxies.some(value => ['ISP', '\u4f4f\u5b85'].includes(value)))
+  const aiDefault = Array.isArray(aiGroup?.proxies) ? aiGroup.proxies.filter(value => ['ISP', '\u4f4f\u5b85'].includes(value)) : []
+  return { subscription: { ...(profile.subscription || { kind: 'saved-config', savedAt: null }), nodes }, egress, aiDefault }
 }
 
 async function saveNetwork(value) {
@@ -235,7 +270,7 @@ async function latestRulesRevision() {
 async function checkRules() {
   const remoteRevision = await latestRulesRevision()
   const localRevision = readRulesState().revision || ''
-  return { remoteRevision, localRevision, updateAvailable: remoteRevision !== localRevision }
+  return { remoteRevision, localRevision, updateAvailable: Boolean(localRevision) && remoteRevision !== localRevision, bootstrapAvailable: !localRevision }
 }
 
 async function updateRules() {
@@ -367,7 +402,8 @@ async function state() {
     statsRunning: Boolean(stats && !stats.killed),
     autostart: Boolean(settings.autostart),
     reportAvailable: fs.existsSync(reportFile),
-    network: readNetwork()
+    network: readNetwork(),
+    saved: savedProfiles()
   }
 }
 

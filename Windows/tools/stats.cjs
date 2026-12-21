@@ -1,4 +1,4 @@
-'use strict'
+﻿'use strict'
 
 const fs = require('node:fs')
 const path = require('node:path')
@@ -29,6 +29,11 @@ function connectionKey(connection, host) {
   return [host, metadata.destinationPort, metadata.sourcePort, connection?.start].join('|')
 }
 
+function routeLabel(connection) {
+  const chains = Array.isArray(connection?.chains) ? connection.chains.filter(value => typeof value === 'string').map(value => value.trim()).filter(Boolean) : []
+  return (chains.length ? chains.join(' -> ') : 'unidentified').slice(0, 300)
+}
+
 function ruleLabel(connection) {
   const rule = typeof connection?.rule === 'string' ? connection.rule.trim() : ''
   const payload = typeof connection?.rulePayload === 'string' ? connection.rulePayload.trim() : ''
@@ -48,6 +53,7 @@ class TrafficLedger {
     this.samples = 0
     this.previous = new Map()
     this.counted = new Set()
+    this.countedRoutes = new Set()
     this.domains = new Map()
   }
 
@@ -64,9 +70,11 @@ class TrafficLedger {
       const download = numberValue(connection.download ?? connection.downloadTotal)
       const upload = numberValue(connection.upload ?? connection.uploadTotal)
       const previous = this.previous.get(key)
+      const deltaDownload = previous ? Math.max(0, download - previous.download) : 0
+      const deltaUpload = previous ? Math.max(0, upload - previous.upload) : 0
       const record = this.domains.get(host) || {
         host, download: 0, upload: 0, connections: 0, unmatchedConnections: 0,
-        rules: new Map(), firstSeen: this.updatedAt, lastSeen: this.updatedAt
+        rules: new Map(), routes: new Map(), firstSeen: this.updatedAt, lastSeen: this.updatedAt
       }
       if (!previous) {
         this.previous.set(key, { download, upload })
@@ -78,7 +86,14 @@ class TrafficLedger {
       }
       record.lastSeen = this.updatedAt
       const label = ruleLabel(connection)
+      const route = routeLabel(connection)
       record.rules.set(label, (record.rules.get(label) || 0) + 1)
+      const routeRecord = record.routes.get(route) || { route, connections: 0, download: 0, upload: 0 }
+      const routeKey = `${key}|${route}`
+      if (!this.countedRoutes.has(routeKey)) { routeRecord.connections++; this.countedRoutes.add(routeKey) }
+      routeRecord.download += deltaDownload
+      routeRecord.upload += deltaUpload
+      record.routes.set(route, routeRecord)
       if (!this.counted.has(key)) {
         record.connections++
         if (isUnmatched(connection)) record.unmatchedConnections++
@@ -97,11 +112,12 @@ class TrafficLedger {
       connections: record.connections,
       unmatchedConnections: record.unmatchedConnections,
       rules: [...record.rules.entries()].sort((a, b) => b[1] - a[1]).map(([rule, count]) => ({ rule, count })),
+      routes: [...record.routes.values()].sort((a, b) => (b.download + b.upload) - (a.download + a.upload) || b.connections - a.connections),
       firstSeen: record.firstSeen,
       lastSeen: record.lastSeen
     })).sort((a, b) => b.total - a.total || b.connections - a.connections || a.host.localeCompare(b.host))
     return {
-      version: 1,
+      version: 2,
       startedAt: this.startedAt,
       updatedAt: this.updatedAt,
       samples: this.samples,
@@ -206,4 +222,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1
 })
 
-module.exports = { TrafficLedger, normalizeHost, isUnmatched, ruleLabel, parseArgs }
+module.exports = { TrafficLedger, normalizeHost, isUnmatched, ruleLabel, routeLabel, parseArgs }

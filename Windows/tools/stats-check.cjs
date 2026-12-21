@@ -11,7 +11,7 @@ assert.equal(isUnmatched({ rule: 'DOMAIN-SUFFIX', rulePayload: 'openai.com' }), 
 
 const ledger = new TrafficLedger()
 ledger.sample({ connections: [
-  { id: 'a', metadata: { host: 'chatgpt.com' }, download: 100, upload: 20, rule: 'MATCH' },
+  { id: 'a', metadata: { host: 'chatgpt.com' }, chains: ['VPN 节点', 'ISP'], download: 100, upload: 20, rule: 'MATCH' },
   { id: 'b', metadata: { host: 'api.openai.com' }, download: 10, upload: 3, rule: 'DOMAIN-SUFFIX', rulePayload: 'openai.com' },
   { id: 'ip', metadata: { host: '192.0.2.1' }, download: 999, upload: 999, rule: 'MATCH' }
 ] })
@@ -26,4 +26,5 @@ assert.deepEqual([chatgpt.download, chatgpt.upload, chatgpt.unmatchedConnections
 assert.deepEqual([api.download, api.upload, api.unmatchedConnections], [20, 5, 0])
 assert.deepEqual(report.unmatched.map(domain => domain.host), ['chatgpt.com'])
 assert.equal(report.domains.some(domain => domain.host === '192.0.2.1'), false)
+assert.equal(chatgpt.routes.some(route => route.route === 'VPN 节点 -> ISP'), true)
 console.log('PASS: traffic stats aggregation, unmatched rules, domain filtering and no auto rule changes')
