@@ -7,8 +7,8 @@
 - Windows 独立包使用 `Windows/tools/import.cjs` 导入 Clash/Mihomo YAML。
 - WMSXWD 模式使用对应订阅请求头，并识别订阅中带“客户端”标记的节点。
 - 普通模式适用于其他 Clash、Mihomo 或 Clash Verge 订阅。
-- 美国 05 只是 WMSXWD 的默认优先项。没有美国 05 时会使用第一个客户端节点。
-- 所有 WMSXWD 客户端节点会进入 `🔒 WMSXWD 客户端` 策略组。
+- 在 Zashboard 的「全部 → 🚀 节点选择」中可选所有订阅节点。美国 05 会排在普通节点列表前面，客户端组内部保留订阅顺序，已记住的选择优先。
+- 选择 `🔒 WMSXWD 客户端` 后，在「节点组」中切换专用节点。「🔗 AI 前置」可单独指定二跳代理使用的 VPN 节点。
 
 ## 分流顺序
 

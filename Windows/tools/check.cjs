@@ -1,7 +1,7 @@
 // Local integration test. Only fake proxies and an isolated cache are passed to Mihomo.
 const assert = require('node:assert/strict')
 const fs = require('node:fs'), path = require('node:path'), http = require('node:http')
-const net = require('node:net'), { spawn } = require('node:child_process')
+const net = require('node:net'), { spawn, spawnSync } = require('node:child_process')
 const { once } = require('node:events'), { setTimeout: wait } = require('node:timers/promises')
 const yaml = require('yaml')
 const root = path.dirname(__dirname), host = '127.0.0.1'
@@ -29,8 +29,10 @@ async function test() {
   const group = name => c['proxy-groups'].find(g => g.name === name)
   const vpns = group(vpn).proxies
   const clientGroup = group('🔒 WMSXWD 客户端')
-  if(clientGroup && (c.proxies||[]).length && vpns.length) assert.equal(vpns[0],clientGroup.name)
-  if((c.proxies||[]).length) assert.ok(vpns.slice(clientGroup?1:0).every(n=>c.proxies.some(p=>p.name===n && !p['dialer-proxy'] && !['direct','reject'].includes(p.type))))
+  for(const id of [vpn,first,ai]) assert.ok(!group(id).hidden)
+  const hasClients = clientGroup && (c.proxies||[]).some(p=>p.name.includes('客户端'))
+  if(hasClients) assert.equal(vpns[0],clientGroup.name)
+  if((c.proxies||[]).length) assert.ok(vpns.slice(hasClients?1:0).every(n=>c.proxies.some(p=>p.name===n && !p['dialer-proxy'] && !['direct','reject'].includes(p.type))))
   for(const p of (c.proxies||[]).filter(p=>p['dialer-proxy'])) assert.equal(p['dialer-proxy'], first)
   for(const g of [first, download]) assert.ok(group(g).proxies.every(n=>n===vpn || vpns.includes(n)))
   assert.ok(!JSON.stringify(c).includes('127.0.0.1:789'))
@@ -47,12 +49,17 @@ async function test() {
   assert.deepEqual(parseEgress({name:'ISP',raw:'http://user:pass@example.com:8080'}),{name:'ISP',type:'http',server:'example.com',port:8080,username:'user',password:'pass'})
   assert.deepEqual(parseEgress({name:'住宅',raw:`type: socks5\nserver: proxy.example.com\nport: 1080\nusername: u\npassword: p`}),{name:'住宅',type:'socks5',server:'proxy.example.com',port:1080,username:'u',password:'p'})
   assert.throws(()=>parseEgress({name:'ISP',raw:'direct://example.com:80'}))
-  const fixture=structuredClone(c)
+  const fixture=yaml.parse(read('tools/template.yaml').toString(), { logLevel: 'silent' })
   fixture.proxies=[]
   const fake05={type:'anytls',name:'美国05-客户端',port:443,server:'192.0.2.8',password:'mock'}
   const fixtureNode={...fake05,name:'新加坡01-客户端',server:'mapping.example.org'}
   const sub=(nodes,hosts={})=>JSON.stringify({proxies:nodes,hosts,tun:{enable:true},'mixed-port':7890,rules:['MATCH,DIRECT']})
   assert.equal(importNodes(sub([{...fake05,name:'普通节点'}]),fixture).nodes,1)
+  assert.ok(!fixture['proxy-groups'][0].hidden)
+  assert.equal(fixture['proxy-groups'][4].hidden,true)
+  assert.deepEqual(fixture['proxy-groups'][4].proxies,[vpn])
+  const ordinary=JSON.stringify(fixture)
+  for(const g of fixture['proxy-groups'].slice(0,5)) g.hidden=true
   const noUs=structuredClone(c); noUs.proxies=[]
   const onlyClient={...fake05,name:'日本01-客户端'}
   assert.equal(importNodes(sub([onlyClient]),noUs,true).preferred,onlyClient.name)
@@ -62,7 +69,9 @@ async function test() {
   assert.equal(importNodes(sub([fixtureNode,fake05],{'mapping.example.org':'192.0.2.1'}),fixture,true).mapped,1)
   const externalMapped=structuredClone(c); externalMapped.proxies=[]
   assert.equal(importNodes(sub([fixtureNode]),externalMapped,true,{'mapping.example.org':'192.0.2.1'}).mapped,1)
-  assert.ok(fixture['proxy-groups'].find(g=>g.name==='🔒 WMSXWD 客户端').proxies.includes(fake05.name))
+  for(const id of [vpn,first,ai,clientGroup.name]) assert.ok(!fixture['proxy-groups'].find(g=>g.name===id).hidden)
+  assert.deepEqual(fixture['proxy-groups'][4].proxies,[fixtureNode.name,fake05.name])
+  assert.equal(fixture['proxy-groups'][0].proxies[0],clientGroup.name)
   assert.equal(fixture.tun.enable,false)
   assert.deepEqual(fixture.rules,c.rules)
   fixture['proxy-groups'][2].proxies=[vpn]
@@ -107,13 +116,15 @@ async function test() {
     const fake = {name:'mock-vpn',type:'http',server:host,port}
     c.proxies = [fake, {name:'ISP',type:'socks5',server:'192.0.2.1',port:1080,'dialer-proxy':first}]
     group(vpn).proxies = [fake.name]
-    if(group('🔒 WMSXWD 客户端')) group('🔒 WMSXWD 客户端').proxies = [fake.name]
+    clientGroup.proxies = [fake.name]
+    clientGroup.hidden = fixture['proxy-groups'][4].hidden
     for(const n of [first,download]) group(n).proxies = [vpn,fake.name]
     group(ai).proxies=['ISP',vpn]
     for(const g of c['proxy-groups'].slice(4)) if(g.proxies.includes(ai)) g.proxies=[ai,vpn,'ISP']
     for(const f of ['rules','geosite.dat','geoip.metadb']) fs.cpSync(path.join(root,f),path.join(sandbox,f),{recursive:true})
     fs.mkdirSync(path.join(sandbox,'zashboard'))
     fs.cpSync(path.join(root,'zashboard','dist'),path.join(sandbox,'zashboard','dist'),{recursive:true})
+    assert.equal(spawnSync(path.join(root,'mihomo.exe'),['-t','-d',sandbox,'-f','-'],{input:ordinary,windowsHide:true,timeout:10000}).status,0)
     const cfg = {mode:'rule','allow-lan':false,'bind-address':host,'mixed-port':mixed,
       'external-controller':host+':'+api, 'external-ui':c['external-ui'],secret:key,
       'geo-auto-update':false, profile:{'store-selected':false}, proxies:c.proxies,
@@ -127,6 +138,9 @@ async function test() {
       await wait(80)
     }
     assert.equal((await request('/proxies',{headers:{}})).status,401)
+    const {proxies} = await (await request('/proxies')).json()
+    for(const id of [vpn,first,ai,clientGroup.name]) assert.ok(!proxies[id].hidden && proxies[id].all.length)
+    assert.deepEqual(proxies[clientGroup.name].all,[fake.name])
     const ui=await (await request('/ui/',{headers:{}})).text()
     assert.ok(ui.includes('zashboard') && !ui.includes('panel-profile'))
     for (const [,asset] of ui.matchAll(/(?:href|src)="\.\/(assets\/[^"]+)"/g)) assert.equal((await request('/ui/'+asset)).status,200)

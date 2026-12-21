@@ -85,9 +85,17 @@ function importNodes(text,c,wms=false,externalHosts={}) {
   const clientNodes=nodes.filter(p=>p.name.includes('客户端'))
   const preferred=(wms && clientNodes.find(p=>p.type==='anytls' && /美国\s*05(?!\d)/.test(p.name))) || clientNodes[0] || nodes[0]
   const names=[preferred,...nodes.filter(p=>p!==preferred)].map(p=>p.name)
-  const [vpn,pre,,download]=c['proxy-groups']
+  const [vpn,pre,ai,download]=c['proxy-groups']
   const clientGroup=c['proxy-groups'].find(g=>g.name==='🔒 WMSXWD 客户端')
-  if(clientGroup) clientGroup.proxies=clientNodes.map(p=>p.name)
+  // Older kits hid every selector, including the only group in Zashboard's Nodes tab.
+  if ([vpn,pre,ai,download,clientGroup].every(g=>g?.hidden===true)) {
+    for (const group of [vpn,pre,ai]) delete group.hidden
+  }
+  if(clientGroup) {
+    // A hidden selector must still be nonempty. Without clients, vpn never links back.
+    clientGroup.proxies=clientNodes.length ? clientNodes.map(p=>p.name) : [vpn.name]
+    clientGroup.hidden=clientNodes.length===0
+  }
   vpn.proxies=[...(clientGroup && clientNodes.length ? [clientGroup.name] : []),...names]
   pre.proxies=[vpn.name,...(clientGroup && clientNodes.length ? [clientGroup.name] : []),...names]
   download.proxies=[vpn.name,...(clientGroup && clientNodes.length ? [clientGroup.name] : []),...names]

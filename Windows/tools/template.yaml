@@ -24,16 +24,13 @@ dns:
 proxy-groups:
   - name: 🚀 节点选择
     type: select
-    hidden: true
     proxies: []
   - name: 🔗 AI 前置
     type: select
-    hidden: true
     proxies:
       - 🚀 节点选择
   - name: 🤖 AI 链路
     type: select
-    hidden: true
     proxies:
       - 🚀 节点选择
   - name: 📥 下载节点
