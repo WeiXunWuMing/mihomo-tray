@@ -140,6 +140,12 @@ function parseEgress(value) {
 }
 function setExit(c,value) {
   const p=parseEgress(value)
+  if (value.keepCredentials && p.type!=='remove' && !value.raw) {
+    const saved=c.proxies.find(x=>x.name===p.name)
+    check(saved && saved.server===p.server && Number(saved.port)===p.port,'代理地址或端口已变更，请重新填写凭据')
+    p.username ||= saved.username || ''
+    p.password ||= saved.password || ''
+  }
   const [vpn,pre,ai]=c['proxy-groups']
   c.proxies=c.proxies.filter(x=>x.name!==p.name)
   if(p.type!=='remove'){

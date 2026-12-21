@@ -14,7 +14,46 @@ assert.match(panelExtension, /history\.replaceState\(null, '', current\)/)
 const listen = async s => { s.listen(0, host); await once(s, 'listening'); return s.address().port }
 const free = async () => { const s = net.createServer(); const p = await listen(s); s.close(); return p }
 
+async function testPanel() {
+  const elements = new Map(), calls = []
+  const get = key => {
+    if (!elements.has(key)) elements.set(key, { dataset: {}, querySelector: get, contains: () => true })
+    return elements.get(key)
+  }
+  const parent = { appendChild: el => elements.set(el.id, el) }
+  const profile = { configured:true, type:'socks5', server:'example.com', port:1080, hasUsername:true, hasPassword:true }
+  const saved = { subscription:{ kind:'wms', nodes:36 }, egress:{ ISP:profile } }
+  const fetch = async url => {
+    const endpoint = new URL(url).pathname
+    calls.push(endpoint)
+    return { ok:true, json:async () => endpoint === '/api/state' ? { saved } : { changed:[] } }
+  }
+  require('node:vm').runInNewContext(panelExtension, {
+    URL, fetch, location:{href:'http://127.0.0.1:19091/?mihomoToken=mock'}, window:{addEventListener(){}},
+    document:{createElement:get, getElementById(){}, head:parent, body:parent}
+  })
+  get('mihomo-control-entry').onclick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls,['/api/state'])
+  assert.doesNotMatch(get('div').innerHTML,/data-github-token/)
+  assert.match(get('[data-saved-subscription]').textContent,/WMSXWD.*36/)
+  assert.equal(get('[data-egress-type]').value,'socks5')
+  assert.equal(get('[data-egress-server]').value,profile.server)
+  for(const field of ['user','pass']){
+    const input=get('[data-egress-'+field+']')
+    assert.equal(input.value,'')
+    assert.match(input.placeholder,/••••/)
+  }
+  get('[data-egress-name]').value='住宅'
+  get('[data-egress-name]').onchange()
+  assert.equal(get('[data-egress-server]').value,'')
+  await get('[data-rules-check]').onclick()
+  assert.deepEqual(calls,['/api/state','/api/rules/check'])
+  assert.equal(get('[data-rules-update]').disabled,true)
+}
+
 async function test() {
+  await testPanel()
   assert.ok(fs.existsSync(path.join(root,'MihomoLauncher.exe')), 'Mihomo launcher is missing')
   const privateFile=path.join(root,'private','config.yaml')
   const c = yaml.parse(read(fs.existsSync(privateFile)?'private/config.yaml':'tools/template.yaml').toString(), { logLevel: 'silent' })
@@ -82,7 +121,13 @@ async function test() {
   const ispFirst=structuredClone(c)
   ispFirst.proxies=[]
   ispFirst['proxy-groups'][2].proxies=[vpn]
-  setExit(ispFirst,{...land,name:'ISP'})
+  setExit(ispFirst,{...land,name:'ISP',username:'original',password:'old'})
+  const edit={...land,name:'ISP',type:'socks5',keepCredentials:true,password:'new'}
+  setExit(ispFirst,edit)
+  assert.deepEqual(ispFirst.proxies[0],{...land,name:'ISP',type:'socks5',username:'original',password:'new',udp:false,'dialer-proxy':first})
+  assert.throws(()=>setExit(ispFirst,{...edit,port:8181}))
+  assert.throws(()=>setExit(ispFirst,{...edit,server:'other.example.com'}))
+  assert.throws(()=>setExit(ispFirst,{...edit,name:'住宅'}))
   assert.equal(ispFirst['proxy-groups'][2].proxies[0],'ISP')
   setExit(fixture,{name:'住宅',type:'remove'})
   assert.equal(fixture['proxy-groups'][2].proxies[0],'ISP')

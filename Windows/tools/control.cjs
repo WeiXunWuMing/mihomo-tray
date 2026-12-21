@@ -13,14 +13,11 @@ const root = path.dirname(__dirname)
 const privateDir = path.join(root, 'private')
 const configFile = path.join(privateDir, 'config.yaml')
 const tokenFile = path.join(privateDir, 'control.token')
-const githubTokenFile = path.join(privateDir, 'github.token')
-const rulesStateFile = path.join(privateDir, 'rules-state.json')
 const settingsFile = path.join(privateDir, 'control-settings.json')
 const reportFile = path.join(root, 'reports', 'traffic-stats.json')
 const importScript = path.join(__dirname, 'import.cjs')
 const statsScript = path.join(__dirname, 'stats.cjs')
 const rulesDir = path.join(root, 'rules')
-const rulesBaselineFile = path.join(rulesDir, '.revision')
 const profileStateFile = path.join(privateDir, 'profile-state.json')
 const mihomo = path.join(root, 'mihomo.exe')
 const node = process.execPath
@@ -28,7 +25,7 @@ const port = Number(process.env.MIHOMO_HELPER_PORT || 19092)
 const maxBody = 4 * 1024 * 1024
 const ruleFiles = ['domainset-download.txt', 'domainset-game-download.txt', 'non_ip-download.txt']
 const ruleBase = 'https://raw.githubusercontent.com/WeiXunWuMing/mihomo-tray/main/Windows/rules/'
-const githubRulesApi = 'https://api.github.com/repos/WeiXunWuMing/mihomo-tray/commits?path=Windows%2Frules&per_page=1'
+let pendingRules = null
 let engine = null
 let stats = null
 
@@ -42,23 +39,6 @@ function token() {
   return fs.readFileSync(tokenFile, 'utf8').trim()
 }
 
-function githubToken() {
-  try { return fs.readFileSync(githubTokenFile, 'utf8').trim() } catch { return '' }
-}
-
-function saveGithubToken(value) {
-  const next = String(value || '').trim()
-  if (next.length > 256 || /[\r\n]/.test(next)) throw new Error('GitHub Token 格式无效')
-  if (!next) { try { fs.unlinkSync(githubTokenFile) } catch {} }
-  else fs.writeFileSync(githubTokenFile, `${next}\n`, { flag: 'w' })
-  return Boolean(next)
-}
-
-function readRulesState() {
-  try { return JSON.parse(fs.readFileSync(rulesStateFile, 'utf8')) } catch {}
-  try { return { revision: fs.readFileSync(rulesBaselineFile, 'utf8').trim(), source: 'package' } } catch { return {} }
-}
-
 function saveProfileState(value) {
   const temp = `${profileStateFile}.${process.pid}.tmp`
   fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`)
@@ -67,12 +47,6 @@ function saveProfileState(value) {
 
 function readProfileState() {
   try { return JSON.parse(fs.readFileSync(profileStateFile, 'utf8')) } catch { return {} }
-}
-
-function saveRulesState(revision) {
-  const temp = `${rulesStateFile}.${process.pid}.tmp`
-  fs.writeFileSync(temp, `${JSON.stringify({ revision, updatedAt: new Date().toISOString() }, null, 2)}\n`)
-  fs.renameSync(temp, rulesStateFile)
 }
 
 function loadSettings() {
@@ -165,7 +139,7 @@ async function runImport(mode, kind, data, allowHttp = false) {
   if (allowHttp) args.push('--allow-http')
   const result = await run(node, args, data, 30000)
   if (result.code !== 0) throw new Error((result.stderr || result.stdout || '导入失败').trim().slice(-800))
-  saveProfileState({ ...readProfileState(), subscription: { kind, mode, savedAt: new Date().toISOString() } })
+  saveProfileState({ subscription: { kind, mode, savedAt: new Date().toISOString() } })
   return result.stdout.trim()
 }
 async function saveEgress(value) {
@@ -173,11 +147,6 @@ async function saveEgress(value) {
   if (!value || !['ISP', '住宅'].includes(value.name)) throw new Error('代理服务商名称无效')
   const result = await run(node, [importScript, 'exit'], JSON.stringify(value), 20000)
   if (result.code !== 0) throw new Error((result.stderr || result.stdout || '代理保存失败').trim().slice(-800))
-  const c = yaml.parse(fs.readFileSync(configFile, 'utf8')) || {}
-  const found = (c.proxies || []).find(item => item && item.name === value.name)
-  const profile = readProfileState()
-  profile.egress = { ...(profile.egress || {}), [value.name]: found ? { type: found.type, server: found.server, port: found.port, savedAt: new Date().toISOString() } : null }
-  saveProfileState(profile)
   return result.stdout.trim()
 }
 
@@ -202,13 +171,16 @@ function savedProfiles() {
   const egress = {}
   for (const name of ['ISP', '\u4f4f\u5b85']) {
     const item = (c.proxies || []).find(value => value && value.name === name)
-    if (item && item.server && Number.isInteger(Number(item.port))) egress[name] = { type: item.type || 'unknown', server: item.server, port: Number(item.port), configured: true }
-    else if (profile.egress?.[name]) egress[name] = { ...profile.egress[name], configured: true }
+    if (item?.server && Number(item.port) > 0 && Number(item.port) <= 65535) {
+      egress[name] = { configured: true, type: item.type, server: item.server, port: Number(item.port),
+        hasUsername: Boolean(item.username), hasPassword: Boolean(item.password) }
+    }
   }
   const nodes = (c.proxies || []).filter(item => item && item.name && !['ISP', '\u4f4f\u5b85'].includes(item.name)).length
   const aiGroup = (c['proxy-groups'] || []).find(group => typeof group?.name === 'string' && /AI/.test(group.name) && Array.isArray(group.proxies) && group.proxies.some(value => ['ISP', '\u4f4f\u5b85'].includes(value)))
   const aiDefault = Array.isArray(aiGroup?.proxies) ? aiGroup.proxies.filter(value => ['ISP', '\u4f4f\u5b85'].includes(value)) : []
-  return { subscription: { ...(profile.subscription || { kind: 'saved-config', savedAt: null }), nodes }, egress, aiDefault }
+  const { kind = 'saved-config', savedAt = null } = profile.subscription || {}
+  return { subscription: { kind, savedAt, nodes }, egress, aiDefault }
 }
 
 async function saveNetwork(value) {
@@ -232,72 +204,61 @@ function fetchRule(address) {
     const u = new URL(address)
     if (u.protocol !== 'https:' || u.hostname !== 'raw.githubusercontent.com') return reject(new Error('规则地址不受信任'))
     const headers = { Accept: 'text/plain', 'User-Agent': 'mihomo-tray-rules' }
-    if (githubToken()) headers.Authorization = `Bearer ${githubToken()}`
     const req = require('node:https').get(u, { agent: false, rejectUnauthorized: true, headers, signal: AbortSignal.timeout(15000) }, response => {
-      if (response.statusCode !== 200) { response.resume(); reject(new Error(`GitHub 规则返回 HTTP ${response.statusCode}${response.statusCode === 404 ? '。私有仓库请先保存 GitHub Token' : ''}`)); return }
+      if (response.statusCode !== 200) { response.resume(); reject(new Error(`GitHub 规则返回 HTTP ${response.statusCode}`)); return }
       const chunks = []; let size = 0
       response.on('data', chunk => { size += chunk.length; if (size > 4 * 1024 * 1024) response.destroy(new Error('规则文件超过 4 MiB')); else chunks.push(chunk) })
       response.on('error', reject)
       response.on('end', () => resolve(Buffer.concat(chunks)))
     })
-    req.on('error', reject)
+    req.on('error', error => reject(error.code === 'ABORT_ERR' ? new Error('连接 GitHub 超时') : error))
   })
-}
-
-function fetchGitHubJson(address) {
-  return new Promise((resolve, reject) => {
-    const u = new URL(address)
-    if (u.protocol !== 'https:' || u.hostname !== 'api.github.com') return reject(new Error('GitHub API 地址不受信任'))
-    const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'mihomo-tray-rules' }
-    if (githubToken()) headers.Authorization = `Bearer ${githubToken()}`
-    const req = require('node:https').get(u, { agent: false, rejectUnauthorized: true, headers, signal: AbortSignal.timeout(15000) }, response => {
-      if (response.statusCode !== 200) { response.resume(); reject(new Error(`GitHub 更新检查返回 HTTP ${response.statusCode}${response.statusCode === 404 ? '。私有仓库请先保存 GitHub Token' : ''}`)); return }
-      const chunks = []; let size = 0
-      response.on('data', chunk => { size += chunk.length; if (size > 512 * 1024) response.destroy(new Error('GitHub 更新信息过大')); else chunks.push(chunk) })
-      response.on('error', reject)
-      response.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { reject(new Error('GitHub 更新信息格式无效')) } })
-    })
-    req.on('error', reject)
-  })
-}
-
-async function latestRulesRevision() {
-  const rows = await fetchGitHubJson(githubRulesApi)
-  if (!Array.isArray(rows) || !rows[0]?.sha) throw new Error('GitHub 没有找到规则提交')
-  return rows[0].sha
 }
 
 async function checkRules() {
-  const remoteRevision = await latestRulesRevision()
-  const localRevision = readRulesState().revision || ''
-  return { remoteRevision, localRevision, updateAvailable: Boolean(localRevision) && remoteRevision !== localRevision, bootstrapAvailable: !localRevision }
+  pendingRules = null
+  const remote = await Promise.all(ruleFiles.map(name => fetchRule(ruleBase + name)))
+  const changes = []
+  for (const [index, name] of ruleFiles.entries()) {
+    const bytes = remote[index]
+    if (!bytes.length) throw new Error('下载的规则文件为空，请稍后重试')
+    const target = path.join(rulesDir, name)
+    const old = fs.existsSync(target) ? fs.readFileSync(target) : null
+    if (!old || old.toString().replaceAll('\r\n', '\n') !== bytes.toString().replaceAll('\r\n', '\n')) {
+      changes.push({ name, target, old, bytes })
+    }
+  }
+  // Apply only the files from this check, even if the remote branch changes meanwhile.
+  pendingRules = changes.length ? { id: crypto.randomUUID(), changes } : null
+  return { changed: changes.map(item => item.name), updateAvailable: changes.length > 0, checkId: pendingRules?.id }
 }
 
-async function updateRules() {
+async function updateRules(checkId) {
   await requireStopped()
-  const remoteRevision = await latestRulesRevision()
+  if (!pendingRules || pendingRules.id !== checkId) throw new Error('请重新检查规则更新')
+  const { changes } = pendingRules
+  pendingRules = null
+  for (const { target, old } of changes) {
+    if (old ? !fs.existsSync(target) || !fs.readFileSync(target).equals(old) : fs.existsSync(target)) {
+      throw new Error('本地规则已更改，请重新检查')
+    }
+  }
   fs.mkdirSync(rulesDir, { recursive: true })
-  const next = new Map()
-  for (const name of ruleFiles) next.set(name, await fetchRule(`${ruleBase}${encodeURIComponent(name)}`))
-  const old = new Map(ruleFiles.map(name => [name, fs.existsSync(path.join(rulesDir, name)) ? fs.readFileSync(path.join(rulesDir, name)) : null]))
   try {
-    for (const [name, bytes] of next) {
-      const target = path.join(rulesDir, name)
+    for (const { target, bytes } of changes) {
       const temp = `${target}.${process.pid}.tmp`
       fs.writeFileSync(temp, bytes, { flag: 'w' }); fs.renameSync(temp, target)
     }
     const result = await run(mihomo, ['-t', '-d', root, '-f', configFile], '', 20000)
     if (result.code !== 0) throw new Error(`规则校验失败：${(result.stderr || result.stdout).trim().slice(-500)}`)
   } catch (error) {
-    for (const [name, bytes] of old) {
-      const target = path.join(rulesDir, name)
-      if (bytes) fs.writeFileSync(target, bytes)
+    for (const { target, old } of changes) {
+      if (old) fs.writeFileSync(target, old)
       else { try { fs.unlinkSync(target) } catch {} }
     }
     throw error
   }
-  saveRulesState(remoteRevision)
-  return { files: ruleFiles.length, bytes: [...next.values()].reduce((sum, value) => sum + value.length, 0), revision: remoteRevision }
+  return { files: changes.length, bytes: changes.reduce((sum, item) => sum + item.bytes.length, 0) }
 }
 
 async function createShortcut() {
@@ -416,7 +377,6 @@ async function handle(request, response) {
     if (request.method === 'GET' && url.pathname === '/api/config') { sendJson(response, 200, { content: fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : '' }); return }
     if (request.method === 'GET' && url.pathname === '/api/report') { sendJson(response, 200, fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, 'utf8')) : null); return }
     if (request.method === 'GET' && url.pathname === '/api/network') { sendJson(response, 200, readNetwork()); return }
-    if (request.method === 'GET' && url.pathname === '/api/rules/token') { sendJson(response, 200, { configured: Boolean(githubToken()) }); return }
     if (request.method === 'GET' && url.pathname === '/api/rules/check') { sendJson(response, 200, await checkRules()); return }
     const body = request.method === 'POST' ? JSON.parse(await readBody(request) || '{}') : null
     if (request.method === 'POST' && url.pathname === '/api/config') { await writeConfig(body.content); sendJson(response, 200, { ok: true }); return }
@@ -424,9 +384,8 @@ async function handle(request, response) {
     if (request.method === 'POST' && url.pathname === '/api/egress/parse') { const { parseEgress } = require(importScript); sendJson(response, 200, { value: parseEgress(body) }); return }
     if (request.method === 'POST' && url.pathname === '/api/egress') { sendJson(response, 200, { ok: true, message: await saveEgress(body) }); return }
     if (request.method === 'POST' && url.pathname === '/api/network') { sendJson(response, 200, { ok: true, network: await saveNetwork(body), state: await state() }); return }
-    if (request.method === 'POST' && url.pathname === '/api/rules/token') { sendJson(response, 200, { ok: true, configured: saveGithubToken(body.token) }); return }
     if (request.method === 'POST' && url.pathname === '/api/shortcut') { sendJson(response, 200, { ok: true, message: await createShortcut() }); return }
-    if (request.method === 'POST' && url.pathname === '/api/rules/update') { sendJson(response, 200, { ok: true, result: await updateRules() }); return }
+    if (request.method === 'POST' && url.pathname === '/api/rules/update') { sendJson(response, 200, { ok: true, result: await updateRules(body.checkId) }); return }
     if (request.method === 'POST' && url.pathname === '/api/engine') { const ok = body.enabled ? await startEngine() : await stopEngine(); sendJson(response, 200, { ok, state: await state() }); return }
     if (request.method === 'POST' && url.pathname === '/api/setting') {
       const settings = loadSettings()
