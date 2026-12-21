@@ -7,6 +7,10 @@ const yaml = require('yaml')
 const root = path.dirname(__dirname), host = '127.0.0.1'
 const key = require('node:crypto').randomBytes(32).toString('hex')
 const read = name => fs.readFileSync(path.join(root, name))
+const panelExtension = read('tools/panel-extension.js').toString()
+assert.match(panelExtension, /sessionStorage\.setItem\(sessionKey/)
+assert.match(panelExtension, /window\.addEventListener\('load'/)
+assert.match(panelExtension, /history\.replaceState\(null, '', current\)/)
 const listen = async s => { s.listen(0, host); await once(s, 'listening'); return s.address().port }
 const free = async () => { const s = net.createServer(); const p = await listen(s); s.close(); return p }
 

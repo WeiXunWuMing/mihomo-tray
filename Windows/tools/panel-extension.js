@@ -1,14 +1,31 @@
 /* Optional Zashboard quick-settings panel. Loaded by the local package's index.html. */
 (() => {
-  const query = new URLSearchParams(location.search)
-  const helper = query.get('mihomoHelper') || 'http://127.0.0.1:19092'
-  const token = query.get('mihomoToken')
-  if (!token || document.getElementById('mihomo-control-entry')) return
+  const sessionKey = 'mihomo-control-session'
+  let saved = {}
+  try { saved = JSON.parse(sessionStorage.getItem(sessionKey) || '{}') } catch {}
+  const current = new URL(location.href)
+  const params = current.searchParams
+  const fromQuery = {
+    helper: params.get('mihomoHelper') || saved.helper || 'http://127.0.0.1:19092',
+    token: params.get('mihomoToken') || saved.token || '',
+    secret: params.get('secret') || saved.secret || '',
+    hostname: params.get('hostname') || saved.hostname || '127.0.0.1',
+    port: params.get('port') || saved.port || '19091',
+    type: params.get('type') || saved.type || 'clash'
+  }
+  if (!fromQuery.token || document.getElementById('mihomo-control-entry')) return
+  if (!params.get('mihomoToken') && fromQuery.token) {
+    for (const [name, value] of Object.entries({ mihomoHelper: fromQuery.helper, mihomoToken: fromQuery.token, secret: fromQuery.secret, hostname: fromQuery.hostname, port: fromQuery.port, type: fromQuery.type })) if (value) params.set(name, value)
+    history.replaceState(null, '', current)
+  }
+  try { sessionStorage.setItem(sessionKey, JSON.stringify(fromQuery)) } catch {}
+  const helper = fromQuery.helper
+  const token = fromQuery.token
   const cleanUrl = new URL(location.href)
   cleanUrl.searchParams.delete('mihomoHelper')
   cleanUrl.searchParams.delete('mihomoToken')
   cleanUrl.searchParams.delete('secret')
-  history.replaceState(null, '', cleanUrl)
+  window.addEventListener('load', () => setTimeout(() => history.replaceState(null, '', cleanUrl), 0), { once: true })
 
   const api = async (path, options = {}) => {
     const response = await fetch(`${helper}${path}`, {
