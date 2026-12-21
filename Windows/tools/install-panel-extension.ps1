@@ -7,9 +7,9 @@ if(!(Test-Path -LiteralPath (Join-Path $dist 'index.html'))){throw '找不到 Za
 Copy-Item -LiteralPath $source -Destination $target -Force
 $index=Join-Path $dist 'index.html'
 $html=[IO.File]::ReadAllText($index)
-if($html -notmatch 'mihomo-control\.js'){
-    $addition='    <script src="./mihomo-control.js"></script>'+[Environment]::NewLine+'  </body>'
-    $html=$html.Replace('</body>',$addition)
-    [IO.File]::WriteAllText($index,$html,(New-Object Text.UTF8Encoding($false)))
-}
+$version=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.Substring(0,12)
+$tag='<script src="./mihomo-control.js?v='+$version+'"></script>'
+$next=[regex]::Replace($html,'<script\s+src="\./mihomo-control\.js(?:\?[^" ]*)?"\s*></script>',$tag)
+if($next -eq $html){$next=$html.Replace('</body>','    '+$tag+[Environment]::NewLine+'  </body>')}
+if($next -ne $html){[IO.File]::WriteAllText($index,$next,(New-Object Text.UTF8Encoding($false)))}
 Write-Host 'Installed Mihomo control panel extension.'
