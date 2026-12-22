@@ -174,7 +174,7 @@ function repairSecret(c) {
   return true
 }
 const apiBase='https://ali.xiajunhuagong.cn/api/v1'
-const language={'Accept-Language':'zh-CN,zh-Hans;q=0.9',Accept:'*/*'}
+const wmsHeaders={'User-Agent':'wmsxwd123',wmsxwd1:'2.0.0',Accept:'application/json'}
 
 function requestText(u,headers,body) {
   return new Promise((resolve,reject)=>{
@@ -201,8 +201,8 @@ async function download(address,wms,allowHttp=false,auto=false) {
   const u=new URL(address)
   if (auto) validateEndpoint({server:u.hostname,port:Number(u.port||443)})
   check(!u.username&&!u.password&&!u.hash&&(u.protocol==='https:'||(u.protocol==='http:'&&allowHttp)),'请使用 HTTPS，HTTP 需另行授权')
-  const headers=wms ? auto ? {...language,'User-Agent':'meta/1.0.10(65)'} :
-    {'User-Agent':'wmsxwd123 clash.meta/1.0',wmsxwd1:'2.0.0',Accept:'*/*'} :
+  // Both import paths must request the same WMSXWD node list.
+  const headers=wms ? {...wmsHeaders,'User-Agent':wmsHeaders['User-Agent']+' clash.meta/1.0',Accept:'*/*'} :
     {'User-Agent':'clash.meta/1.19.33',Accept:'*/*'}
   return requestText(u,headers)
 }
@@ -210,16 +210,15 @@ async function download(address,wms,allowHttp=false,auto=false) {
 async function fetchSubscription(source) {
   if(source.kind==='normal') return download(source.url,false,false,true)
   check(source.kind==='wms','订阅类型无效')
-  const headers={...language,'User-Agent':'NextinApp/1.0.10(65)'}
   async function login() {
     check(source.email && source.password,'登录已过期，请重新设置自动更新')
     const body=JSON.stringify({email:source.email,password:source.password})
-    const res=await requestText(new URL(apiBase+'/passport/auth/login'),{...headers,'Content-Type':'application/json'},body)
+    const res=await requestText(new URL(apiBase+'/passport/auth/login'),{...wmsHeaders,'Content-Type':'application/json'},body)
     const auth=JSON.parse(res.text)?.data?.auth_data
     check(typeof auth==='string' && auth.length>0 && auth.length<=16384 && !/[\r\n]/.test(auth),'登录失败，请核对邮箱和密码')
     source.auth=auth
   }
-  const metadata=()=>requestText(new URL(apiBase+'/user/getSubscribe'),{...headers,Authorization:source.auth})
+  const metadata=()=>requestText(new URL(apiBase+'/user/getSubscribe'),{...wmsHeaders,Authorization:source.auth})
   const cached=!!source.auth
   if(!cached) await login()
   let response
@@ -246,8 +245,11 @@ function refreshPlan(current,text,wms,mapping) {
     '节点分组已自定义，请手动导入')
   const before=nodesOf(config), hosts={...config.hosts}, priorId=nodeId(config)
   const info=importNodes(text,config,wms,mapping)
-  check(!info.skipped,'客户端节点映射不完整，暂不更新')
-  check(!wms || info.client || !before.some(p=>p.name.includes('客户端')),'订阅缺少原有的客户端组，暂不更新')
+  check(!info.skipped,'有 '+info.skipped+' 个客户端节点缺少地址映射，已保留原配置，请稍后重试')
+  if(wms && !info.client) {
+    const prior=before.filter(p=>p.name.includes('客户端')).length
+    check(!prior,'收到 '+info.source+' 个节点，识别到 0 个客户端专用节点。已保留原来的 '+prior+' 个专用节点，请核对账号和套餐后重试')
+  }
   const previous=new Map(before.map(p=>[p.name,p]))
   const after=nodesOf(config)
   let added=0,updated=0

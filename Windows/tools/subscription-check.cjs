@@ -42,7 +42,9 @@ function fixture() {
     return {on(){}, end(body){
       if(url.hostname==='ali.xiajunhuagong.cn'){
         assert.equal(url.protocol,'https:')
-        assert.equal(headers['User-Agent'],'NextinApp/1.0.10(65)')
+        assert.equal(headers['User-Agent'],'wmsxwd123')
+        assert.equal(headers.wmsxwd1,'2.0.0')
+        assert.equal(headers.Accept,'application/json')
         if(url.pathname.endsWith('/login')) {
           assert.equal(JSON.parse(body).password,'fixture-password')
           record('login')
@@ -52,18 +54,24 @@ function fixture() {
         assert.equal(headers.Authorization,'fixture-session-'+session)
         record('metadata')
         if(mode()==='revoked' || (mode()==='expired' && session===2)) return reply(callback,{},401)
-        const address='http://example.org/sub?fixture-'+(++sequence)
+        const address=(mode()==='tls'?'https':'http')+'://example.org/sub?fixture-'+(++sequence)
         return reply(callback,{data:{subscribe_url:address}})
       }
       assert.equal(headers.Authorization,undefined)
-      if(url.protocol==='http:') {
-        assert.equal(headers['User-Agent'],'meta/1.0.10(65)')
+      if(url.pathname==='/sub') {
+        assert.equal(headers['User-Agent'],'wmsxwd123 clash.meta/1.0')
+        assert.equal(headers.wmsxwd1,'2.0.0')
+        assert.equal(headers.Accept,'*/*')
         assert.equal(url.search,'?fixture-'+sequence)
+      } else {
+        assert.equal(headers.wmsxwd1,undefined)
+        assert.equal(headers['User-Agent'],'clash.meta/1.19.33')
       }
       record('download')
       if(mode()==='redirect') return reply(callback,{},302)
       if(mode()==='empty') return reply(callback,{proxies:[]})
       const node={name:'A客户端',type:'anytls',server:'192.0.2.8',password:'fixture-node',port:443}
+      if(mode()==='ordinary') return reply(callback,{proxies:[{...node,name:'A'}]})
       if(['due','reject'].includes(mode())) node.server='192.0.2.4'
       const other={...node,name:'B客户端',server:mode()==='missing'?'unmapped.example.org':'client.example.org'}
       if(mode()==='removed') return reply(callback,{proxies:[node]})
@@ -120,7 +128,8 @@ async function test(){
     await sub('enable',credentials,false)
     assert.equal(count('download'),0)
     assert.equal(read(configFile),old)
-    await sub('enable',{...credentials,allowHttp:true})
+    const enabled=await sub('enable',{...credentials,allowHttp:true})
+    assert.match(enabled.message,/客户端 2 · 映射 1/)
     assert.equal(count('reload'),1)
     assert.equal((await (await core(selector)).json()).all.length,2)
     assert.equal((await core(selector,{method:'PUT',body:JSON.stringify({name:'B客户端'})})).status,204)
@@ -138,6 +147,16 @@ async function test(){
     assert.equal(count('login'),3)
     assert.equal(count('reload'),1)
     assert.equal(read(configFile),good)
+    mode('ordinary')
+    const priorDownloads=count('download')
+    const missing=await sub('refresh',{},false)
+    assert.match(missing.error,/收到 1 个节点.*0 个客户端.*保留原来的 2 个/)
+    assert.equal(count('download'),priorDownloads+1)
+    assert.equal(count('reload'),1)
+    assert.equal(read(configFile),good)
+    mode('tls')
+    await sub('refresh')
+    assert.equal(count('reload'),1)
     for (const name of ['redirect','empty','removed','missing','reject']) {
       mode(name)
       await sub('refresh',{},false)

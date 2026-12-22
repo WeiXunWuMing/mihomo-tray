@@ -249,7 +249,7 @@ async function refreshSubscription(body) {
     const sealed = !setup && !wms ? saved.sealed : await protectSource(source)
     const last=Date.now()
     const next=last+Math.min(hours,Number.isInteger(hint) && hint>0 ? hint : hours)*3600000
-    const note=plan.info.nodes+' 个节点 · '+plan.note+(wms?' · 映射 '+plan.info.mapped:'')
+    const note=plan.info.nodes+' 个节点 · '+plan.note+(wms?' · 客户端 '+plan.info.client+' · 映射 '+plan.info.mapped:'')
     await applyNodes(current,plan,{...original,
       subscription:{kind:source.kind,mode:'auto',savedAt:new Date(last).toISOString()},
       refresh:{hours,last,next,note,id:plan.id,sealed,allowHttp:source.allowHttp,renew:source.renew}
