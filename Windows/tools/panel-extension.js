@@ -113,6 +113,7 @@
     versions(mask)
     const saved = state.saved || {}
     const subscription = saved.subscription
+    const kind = subscription?.kind === 'wms' ? 'WMSXWD' : subscription?.kind === 'normal' ? 'Clash / Mihomo' : '本地配置'
     const auto = state.subscriptionUpdate || {}
     const time = value => new Date(value).toLocaleString()
     root.querySelector('[data-auto-label]').textContent = auto.enabled
@@ -128,7 +129,6 @@
     root.querySelector('[data-auto-setup]').hidden = !!auto.enabled
     root.querySelector('[data-auto-details]').hidden = !!auto.enabled
     const subNode = root.querySelector('[data-saved-subscription]')
-    const kind = subscription?.kind === 'wms' ? 'WMSXWD' : subscription?.kind === 'normal' ? 'Clash / Mihomo' : '本地配置'
     subNode.className = subscription?.nodes ? 'mi-saved active' : 'mi-saved'
     subNode.textContent = subscription?.nodes ? `✓ 已导入 ${kind} · ${subscription.nodes} 个节点${subscription.savedAt ? ' · ' + new Date(subscription.savedAt).toLocaleString() : ''}` : '尚未导入订阅'
     root.querySelector('[data-saved-egress]').innerHTML = ['ISP', '住宅'].map(name => {
