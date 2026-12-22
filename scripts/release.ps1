@@ -47,7 +47,7 @@ Write-Distribution "$kit.zip" $files
 if ($version -eq 10) { Write-Distribution "$kit-Upgrade.zip" ([IO.File]::ReadAllLines("$build\patch.txt")) }
 $hashes = Get-ChildItem -LiteralPath $out -File | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() + '  ' + $_.Name }
 [IO.File]::WriteAllLines("$out\SHA256SUMS.txt",[string[]]$hashes,[Text.Encoding]::ASCII)
-foreach ($test in 'check','stats-check','control-check','port-check','update-check') {
+foreach ($test in 'check','stats-check','control-check','subscription-check','port-check','update-check') {
     Copy-Item -LiteralPath "$repo\Windows\tools\$test.cjs" -Destination "$stage\tools"
     & $node "$stage\tools\$test.cjs"
     if ($LASTEXITCODE) { throw "Test failed $test" }

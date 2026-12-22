@@ -1,0 +1,182 @@
+'use strict'
+// A real core and Windows DPAPI, with no system proxy, vendor, or public network operations.
+const assert = require('node:assert/strict')
+const fs = require('node:fs'), path = require('node:path'), cp = require('node:child_process')
+const yaml = require('yaml')
+const {setTimeout:wait} = require('node:timers/promises')
+const {once} = require('node:events')
+const root = path.dirname(__dirname)
+const configFile = 'private/config.yaml', profile = 'private/profile-state.json'
+const read = file => fs.readFileSync(file,'utf8')
+const write = (file,value)=>fs.writeFileSync(file,JSON.stringify(value))
+
+function fixture() {
+  const assert=require('node:assert/strict'), fs=require('node:fs'), cp=require('node:child_process')
+  const https=require('node:https'), http=require('node:http'), {Readable}=require('node:stream')
+  cp.spawnSync=cmd=>{assert.equal(cmd,'reg.exe');return {status:0,stdout:''}}
+  const interval=global.setInterval
+  global.setInterval=(cb,t)=>interval(cb,t===30000 ? 200 : t)
+  const mode=()=>fs.readFileSync('private/mode','utf8')
+  const record=event=>fs.appendFileSync('private/events',event+'\n')
+  const originalFetch=global.fetch
+  global.fetch=async (url,options)=>{
+    assert(url.startsWith('http://127.0.0.1:19091/'))
+    if (url.includes('/configs?')) {
+      record('reload')
+      if(mode()==='reject' && JSON.parse(options.body).payload.includes('192.0.2.4')) return {ok:false}
+    }
+    return originalFetch(url.replace(':19091/',':'+process.env.TEST_CONTROLLER+'/'),options)
+  }
+  const reply=(callback,body,status=200)=>{
+    const stream=Readable.from([Buffer.from(JSON.stringify(body))])
+    stream.headers={'profile-update-interval':'2'}
+    stream.statusCode=status
+    callback(stream)
+    return stream
+  }
+  https.get=(url,opts,callback)=>reply(callback,[{domain:'client.example.org',ip:'192.0.2.2'}])
+  let session=0,sequence=0
+  https.request=http.request=(url,opts,callback)=>{
+    assert.equal(opts.agent,false)
+    const headers=opts.headers
+    return {on(){}, end(body){
+      if(url.hostname==='ali.xiajunhuagong.cn'){
+        assert.equal(url.protocol,'https:')
+        assert.equal(headers['User-Agent'],'NextinApp/1.0.10(65)')
+        if(url.pathname.endsWith('/login')) {
+          assert.equal(JSON.parse(body).password,'fixture-password')
+          record('login')
+          return reply(callback,{data:{auth_data:'fixture-session-'+(++session)}})
+        }
+        assert(url.pathname.endsWith('/getSubscribe'))
+        assert.equal(headers.Authorization,'fixture-session-'+session)
+        record('metadata')
+        if(mode()==='revoked' || (mode()==='expired' && session===2)) return reply(callback,{},401)
+        const address='http://example.org/sub?fixture-'+(++sequence)
+        return reply(callback,{data:{subscribe_url:address}})
+      }
+      assert.equal(headers.Authorization,undefined)
+      if(url.protocol==='http:') {
+        assert.equal(headers['User-Agent'],'meta/1.0.10(65)')
+        assert.equal(url.search,'?fixture-'+sequence)
+      }
+      record('download')
+      if(mode()==='redirect') return reply(callback,{},302)
+      if(mode()==='empty') return reply(callback,{proxies:[]})
+      const node={name:'A客户端',type:'anytls',server:'192.0.2.8',password:'fixture-node',port:443}
+      if(['due','reject'].includes(mode())) node.server='192.0.2.4'
+      const other={...node,name:'B客户端',server:mode()==='missing'?'unmapped.example.org':'client.example.org'}
+      if(mode()==='removed') return reply(callback,{proxies:[node]})
+      return reply(callback,{proxies:[node,other],rules:['MATCH,DIRECT'],'mixed-port':1,tun:{enable:true}})
+    }}
+  }
+  require('./tools/control.cjs')
+}
+
+async function port() {
+  const s=require('node:net').createServer()
+  s.listen(0,'127.0.0.1'); await once(s,'listening')
+  const p=s.address().port
+  s.close()
+  return p
+}
+
+async function test(){
+  process.chdir(root)
+  assert(!fs.existsSync('private'))
+  const control=await port(), api=await port(), mixed=await port()
+  const key=require('node:crypto').randomBytes(32).toString('hex')
+  const c=yaml.parse(read('tools/template.yaml'))
+  Object.assign(c,{'external-controller':'127.0.0.1:'+api,secret:key,'mixed-port':mixed,proxies:[],hosts:{'custom.example.org':'192.0.2.88'}})
+  const {importNodes,setExit}=require('./import.cjs')
+  importNodes(JSON.stringify({proxies:[{name:'A客户端',type:'anytls',server:'192.0.2.7',password:'fixture-node',port:443}]}),c,true)
+  c.hosts['custom.example.org']='192.0.2.88'
+  setExit(c,{name:'ISP',type:'socks5',server:'192.0.2.9',port:12345})
+  fs.mkdirSync('private')
+  fs.writeFileSync(configFile,'# local comment\n'+yaml.stringify(c))
+  const mode=name=>fs.writeFileSync('private/mode',name)
+  const count=name=>read('private/events').split('\n').filter(v=>v===name).length
+  mode('ok')
+  const child=cp.spawn(process.execPath,['-e','('+fixture.toString()+')()'],{cwd:root,windowsHide:true,
+    env:{...process.env,MIHOMO_HELPER_PORT:String(control),TEST_CONTROLLER:String(api)},stdio:['ignore','ignore','inherit']})
+  async function request(route,body,ok=true) {
+    const r=await fetch('http://127.0.0.1:'+control+'/api/'+route,{method:body?'POST':'GET',
+      headers:{'X-Mihomo-Control-Token':read('private/control.token')},body:JSON.stringify(body),signal:AbortSignal.timeout(30000)})
+    const data=await r.json()
+    assert.equal(r.ok,ok,route+': '+(data.error || data.message || r.status))
+    assert.doesNotMatch(JSON.stringify(data),/fixture-session|fixture-password|fixture-token|fixture-user|sealed/)
+    return data
+  }
+  const sub=(action,body={},ok=true)=>request('subscription',{action,...body},ok)
+  const core=async (route,options={})=>fetch('http://127.0.0.1:'+api+'/'+route,{headers:{Authorization:'Bearer '+key},...options})
+  const selector='proxies/'+encodeURIComponent('🔒 WMSXWD 客户端')
+  const credentials={kind:'wms',hours:3,email:'fixture-user@example.org',password:'fixture-password',renew:true}
+  try {
+    for(let i=0;i<60 && !fs.existsSync('private/control.token');i++) await wait(100)
+    await wait(100)
+    await request('engine',{enabled:true})
+    assert.equal((await request('state')).subscriptionUpdate.enabled,false)
+    const old=read(configFile)
+    await sub('enable',credentials,false)
+    assert.equal(count('download'),0)
+    assert.equal(read(configFile),old)
+    await sub('enable',{...credentials,allowHttp:true})
+    assert.equal(count('reload'),1)
+    assert.equal((await (await core(selector)).json()).all.length,2)
+    assert.equal((await core(selector,{method:'PUT',body:JSON.stringify({name:'B客户端'})})).status,204)
+    const good=read(configFile), cfg=yaml.parse(good)
+    assert(good.includes('# local comment'))
+    assert.deepEqual(cfg.rules,c.rules)
+    assert.equal(cfg.hosts['client.example.org'],'192.0.2.2')
+    assert.equal(cfg.hosts['custom.example.org'],'192.0.2.88')
+    assert.equal(cfg.proxies[0]['dialer-proxy'],'🔗 AI 前置')
+    assert.equal(cfg['mixed-port'],mixed)
+    assert.equal(cfg.tun.enable,false)
+    assert.doesNotMatch(read(profile),/fixture-user|fixture-password|fixture-session|example.org/)
+    mode('expired')
+    await sub('refresh')
+    assert.equal(count('login'),3)
+    assert.equal(count('reload'),1)
+    assert.equal(read(configFile),good)
+    for (const name of ['redirect','empty','removed','missing','reject']) {
+      mode(name)
+      await sub('refresh',{},false)
+      assert.equal(read(configFile),good)
+    }
+    assert.equal((await (await core(selector)).json()).now,'B客户端')
+    mode('due')
+    const settings=JSON.parse(read(profile))
+    settings.refresh.next=1
+    write(profile,settings)
+    for(let i=0;i<100 && JSON.parse(read(profile)).refresh.next===1;i++) await wait(150)
+    const state=(await request('state')).subscriptionUpdate
+    assert.equal(state.next-state.last,2*3600000,state.note)
+    assert(read(configFile).includes('192.0.2.4'))
+    assert.equal((await (await core(selector)).json()).now,'B客户端')
+    await sub('disable')
+    assert(!JSON.parse(read(profile)).refresh)
+    mode('ok')
+    await sub('enable',{...credentials,renew:false,allowHttp:true})
+    mode('revoked')
+    await sub('refresh',{},false)
+    assert.equal(count('login'),4)
+    assert.equal((await request('state')).subscriptionUpdate.next,null)
+    await sub('disable')
+    mode('ok')
+    await sub('enable',{kind:'normal',hours:5,url:'http://example.org'},false)
+    await sub('enable',{kind:'normal',hours:5,url:'https://example.org/fixture-token'})
+    assert.doesNotMatch(read(profile),/fixture-token/)
+    await sub('refresh')
+    await request('engine',{enabled:false})
+    await wait(350)
+    await request('import',{kind:'normal',mode:'file',data:JSON.stringify({proxies:cfg.proxies.slice(1)})})
+    assert.equal((await request('state')).subscriptionUpdate.enabled,false)
+    console.log('PASS: DPAPI, one-use URL, session renewal, scheduled refresh, actual hot reload, selections, rollback, import reset')
+  } finally {
+    await request('engine',{enabled:false}).catch(()=>{})
+    child.kill()
+    await wait(300)
+    fs.rmSync('private',{recursive:true,force:true})
+  }
+}
+test().catch(e=>{console.error(e);process.exitCode=1})

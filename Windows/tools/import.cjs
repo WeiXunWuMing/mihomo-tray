@@ -173,24 +173,105 @@ function repairSecret(c) {
   c.secret=crypto.randomBytes(32).toString('hex')
   return true
 }
-function download(address,wms,allowHttp=false) {
-  const u=new URL(address)
-  check(!u.username&&!u.password&&!u.hash&&(u.protocol==='https:'||(u.protocol==='http:'&&allowHttp)),'订阅地址不符合要求')
+const apiBase='https://ali.xiajunhuagong.cn/api/v1'
+const language={'Accept-Language':'zh-CN,zh-Hans;q=0.9',Accept:'*/*'}
+
+function requestText(u,headers,body) {
   return new Promise((resolve,reject)=>{
-    const client=require(u.protocol==='https:'?'node:https':'node:http')
-    const options={agent:false,signal:AbortSignal.timeout(18000),
-      headers:wms?{'User-Agent':'wmsxwd123 clash.meta/1.0',wmsxwd1:'2.0.0',Accept:'*/*'}:{'User-Agent':'clash.meta/1.19.33',Accept:'*/*'}}
-    if(u.protocol==='https:') options.rejectUnauthorized=true
-    const req=client.get(u,options,res=>{
-      if(res.statusCode!==200){res.destroy();reject(Object.assign(new Error('订阅服务器返回 HTTP '+res.statusCode),{safe:true}));return}
+    const client=u.protocol==='https:' ? https : require('node:http')
+    const req=client.request(u,{agent:false,rejectUnauthorized:true,signal:AbortSignal.timeout(18000),
+      method:body?'POST':'GET',headers},res=>{
+      if(res.statusCode!==200){
+        res.destroy()
+        reject(Object.assign(new Error('服务商返回 HTTP '+res.statusCode),{safe:true,status:res.statusCode}))
+        return
+      }
       const chunks=[]
       let length=0
       res.on('data',b=>{length+=b.length;if(length>limit)res.destroy(new Error('size'));else chunks.push(b)})
       res.on('error',reject)
-      res.on('end',()=>resolve(Buffer.concat(chunks).toString('utf8')))
+      res.on('end',()=>resolve({text:Buffer.concat(chunks).toString('utf8'),hours:Number(res.headers['profile-update-interval'])}))
     })
     req.on('error',reject)
+    req.end(body)
   })
+}
+
+async function download(address,wms,allowHttp=false,auto=false) {
+  const u=new URL(address)
+  if (auto) validateEndpoint({server:u.hostname,port:Number(u.port||443)})
+  check(!u.username&&!u.password&&!u.hash&&(u.protocol==='https:'||(u.protocol==='http:'&&allowHttp)),'请使用 HTTPS，HTTP 需另行授权')
+  const headers=wms ? auto ? {...language,'User-Agent':'meta/1.0.10(65)'} :
+    {'User-Agent':'wmsxwd123 clash.meta/1.0',wmsxwd1:'2.0.0',Accept:'*/*'} :
+    {'User-Agent':'clash.meta/1.19.33',Accept:'*/*'}
+  return requestText(u,headers)
+}
+
+async function fetchSubscription(source) {
+  if(source.kind==='normal') return download(source.url,false,false,true)
+  check(source.kind==='wms','订阅类型无效')
+  const headers={...language,'User-Agent':'NextinApp/1.0.10(65)'}
+  async function login() {
+    check(source.email && source.password,'登录已过期，请重新设置自动更新')
+    const body=JSON.stringify({email:source.email,password:source.password})
+    const res=await requestText(new URL(apiBase+'/passport/auth/login'),{...headers,'Content-Type':'application/json'},body)
+    const auth=JSON.parse(res.text)?.data?.auth_data
+    check(typeof auth==='string' && auth.length>0 && auth.length<=16384 && !/[\r\n]/.test(auth),'登录失败，请核对邮箱和密码')
+    source.auth=auth
+  }
+  const metadata=()=>requestText(new URL(apiBase+'/user/getSubscribe'),{...headers,Authorization:source.auth})
+  const cached=!!source.auth
+  if(!cached) await login()
+  let response
+  try { response=await metadata() }
+  catch(e) {
+    if(!cached || ![401,403,404,410].includes(e.status)) throw e
+    await login()
+    response=await metadata()
+  }
+  const address=JSON.parse(response.text)?.data?.subscribe_url
+  check(typeof address==='string' && /^https?:\/\//i.test(address),'未获取到订阅地址，请检查套餐或重新设置')
+  // Never send the panel session to the download server or retry a one-use URL.
+  return download(address,true,source.allowHttp===true,true)
+}
+
+const nodesOf=c=>(c?.proxies || []).filter(p=>!p['dialer-proxy'])
+const nodeId=c=>crypto.createHash('sha256').update(JSON.stringify(nodesOf(c))).digest('hex')
+function refreshPlan(current,text,wms,mapping) {
+  const doc=yaml.parseDocument(current,{logLevel:'error'})
+  check(!doc.errors.length,'本地配置无法解析')
+  const config=doc.toJS({maxAliasCount:50})
+  const groups=config['proxy-groups']
+  check(['🚀 节点选择','🔗 AI 前置','🤖 AI 链路','📥 下载节点'].every((n,i)=>groups?.[i]?.name===n),
+    '节点分组已自定义，请手动导入')
+  const before=nodesOf(config), hosts={...config.hosts}, priorId=nodeId(config)
+  const info=importNodes(text,config,wms,mapping)
+  check(!info.skipped,'客户端节点映射不完整，暂不更新')
+  check(!wms || info.client || !before.some(p=>p.name.includes('客户端')),'订阅缺少原有的客户端组，暂不更新')
+  const previous=new Map(before.map(p=>[p.name,p]))
+  const after=nodesOf(config)
+  let added=0,updated=0
+  for(const p of after) {
+    const old=previous.get(p.name)
+    if(!old) added++
+    else if(!require('node:util').isDeepStrictEqual(old,p) ||
+      (config.hosts[p.server] && config.hosts[p.server]!==hosts[p.server])) updated++
+    previous.delete(p.name)
+  }
+  const removed=previous.size
+  if(!added&&!updated&&!removed) return {info,id:priorId,note:'节点无变化'}
+  // Keep unrelated hosts, ISP, routing rules, and comments outside managed lists.
+  for(const p of before) if(wms && p.name.includes('客户端') && !net.isIP(p.server)) delete hosts[p.server]
+  config.hosts={...hosts,...config.hosts}
+  doc.set('hosts',doc.createNode(config.hosts))
+  doc.set('proxies',doc.createNode(config.proxies))
+  for(const [i,g] of groups.entries()) {
+    if(![0,1,3].includes(i) && g.name!=='🔒 WMSXWD 客户端') continue
+    doc.setIn(['proxy-groups',i,'proxies'],doc.createNode(g.proxies))
+    if(g.hidden!==undefined) doc.setIn(['proxy-groups',i,'hidden'],g.hidden)
+  }
+  return {config,content:doc.toString({lineWidth:0}),info,id:nodeId(config),
+    note:'新增 '+added+' · 变更 '+updated+' · 移除 '+removed}
 }
 async function main(){
   const mode=process.argv[2]
@@ -225,15 +306,17 @@ async function main(){
     const allowHttp=process.argv[4]==='--allow-http'
     check(mode!=='http'||allowHttp,'HTTP subscription requires explicit confirmation')
     const mapping=wms?await loadWmsMap():{hosts:{},source:'不适用'}
-    const info=importNodes(mode==='file'?input:await download(input,wms,allowHttp),c,wms,mapping.hosts)
+    const info=importNodes(mode==='file'?input:(await download(input,wms,allowHttp)).text,c,wms,mapping.hosts)
     console.log('订阅节点',info.source,'  可用节点',info.nodes,'  客户端',info.client,'  地址映射',info.mapped,'  映射来源',mapping.source,'  跳过未映射专用节点',info.skipped,'  未校验证书',info.unverified)
     if(wms && !info.client) console.log('此订阅没有可用的客户端专用节点，请核对订阅类型。')
   }
   save(c)
+  // A manual subscription replacement also supersedes the scheduled source in CLI mode.
+  if(mode!=='exit') fs.rmSync(path.join(root,'private','profile-state.json'),{force:true})
   console.log('配置已通过官方内核校验并保存。重启独立版后生效。')
 }
 if(require.main===module)main().catch(e=>{
   console.error(e.safe?e.message:'导入失败，原配置已保留。')
   process.exitCode=1
 })
-module.exports={importNodes,setExit,parseEgress,decodeWmsMap,loadWmsMap,repairSecret}
+module.exports={importNodes,setExit,parseEgress,decodeWmsMap,loadWmsMap,repairSecret,fetchSubscription,refreshPlan,nodeId}

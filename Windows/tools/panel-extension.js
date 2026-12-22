@@ -51,6 +51,9 @@
     .mi-saved .active,.mi-saved.active{color:#166534;background:#ecfdf5;font-weight:600}
     .mi-rules .mi-button{white-space:nowrap;padding:8px 14px}.mi-rules .mi-help{overflow-wrap:anywhere}
     .mi-rules .mi-button:disabled{background:#f1f5f9;color:#64748b;border-color:#e2e8f0;opacity:1}
+    .mi-auto{border-top:1px solid #e2e8f0;margin-top:12px;padding-top:12px}
+    .mi-auto label{display:block;margin:6px 0}.mi-auto summary{cursor:pointer;color:#1d4ed8}
+    .mi-auto [hidden]{display:none!important}.mi-auto [type=number]{width:82px}
     [data-egress-raw]{margin-top:8px;resize:vertical}
   `
   document.head.appendChild(css)
@@ -71,6 +74,7 @@
     if (reset !== 'egress') {
       const kind = panel.querySelector('[data-import-kind]')
       if (subscription?.nodes && ['wms', 'normal'].includes(subscription.kind)) kind.value = subscription.kind
+      kind.onchange()
       panel.querySelector('[data-import-url]').placeholder = subscription?.nodes ? '已导入节点，粘贴新地址可替换订阅' : '或粘贴 HTTPS / HTTP 订阅地址'
     }
     if (reset !== 'subscription') {
@@ -109,6 +113,20 @@
     versions(mask)
     const saved = state.saved || {}
     const subscription = saved.subscription
+    const auto = state.subscriptionUpdate || {}
+    const time = value => new Date(value).toLocaleString()
+    root.querySelector('[data-auto-label]').textContent = auto.enabled
+      ? (auto.next ? '自动更新已开启' : '自动更新已暂停') + ' · ' + kind
+      : '自动更新未开启'
+    root.querySelector('[data-auto-status]').textContent = auto.enabled
+      ? [auto.note, '上次成功 ' + time(auto.last), auto.next ? '下次检查 ' + time(auto.next) : '请重新设置或手动重试',
+        !state.engineOwned && '自动检查需启动本工具的代理服务', auto.allowHttp && '已允许明文 HTTP',
+        auto.renew && '会话过期自动登录'].filter(Boolean).join(' · ')
+      : '手动导入只保存节点。要定期刷新，请在下方设置。'
+    root.querySelector('[data-auto-status]').style = auto.failed ? 'color:#b91c1c' : ''
+    root.querySelector('[data-auto-now]').hidden = root.querySelector('[data-auto-off]').hidden = !auto.enabled
+    root.querySelector('[data-auto-setup]').hidden = !!auto.enabled
+    root.querySelector('[data-auto-details]').hidden = !!auto.enabled
     const subNode = root.querySelector('[data-saved-subscription]')
     const kind = subscription?.kind === 'wms' ? 'WMSXWD' : subscription?.kind === 'normal' ? 'Clash / Mihomo' : '本地配置'
     subNode.className = subscription?.nodes ? 'mi-saved active' : 'mi-saved'
@@ -245,6 +263,55 @@
     }
   }
 
+  function setupSubscription(panel) {
+    const field = name => panel.querySelector('[data-auto-' + name + ']')
+    const kind = panel.querySelector('[data-import-kind]')
+    const address = panel.querySelector('[data-import-url]')
+    kind.onchange = () => {
+      field('normal').hidden = kind.value==='wms'
+      field('wms').hidden = kind.value!=='wms'
+    }
+    async function update(action) {
+      const body = {action}
+      if (action==='disable' && !window.confirm('停止定时检查并清除本机保存的订阅凭据？已导入的节点会保留。')) return
+      if (action==='enable') {
+        body.hours = Number(field('hours').value)
+        body.kind = kind.value
+        if (body.kind==='wms') {
+          body.email = field('email').value.trim()
+          body.password = field('password').value
+          body.renew = field('renew').checked
+          body.allowHttp = field('http').checked
+          field('password').value = ''
+        } else body.url = address.value.trim()
+      }
+      const busy = value => {
+        for (const name of ['enable','now','off']) field(name).disabled = value
+      }
+      busy(true)
+      message(action==='disable' ? '正在清除更新凭据…' : '正在获取并校验订阅，请稍候…')
+      try {
+        const result = await api('/api/subscription',{method:'POST',body:JSON.stringify(body)})
+        if (mask!==panel) return
+        if (action==='enable') {
+          address.value = field('email').value = ''
+          field('http').checked = field('renew').checked = false
+          field('details').open = false
+        }
+        if (action!=='disable') subscriptionChanged = true
+        message(result.message)
+      } catch (error) {
+        if (mask===panel) message(error.message,true)
+      } finally {
+        busy(false)
+        if (mask===panel) await refresh('subscription').catch(()=>message('请重新打开设置查看结果',true))
+      }
+    }
+    field('enable').onclick = () => update('enable')
+    field('now').onclick = () => update('refresh')
+    field('off').onclick = () => update('disable')
+  }
+
   function createModal() {
     mask = document.createElement('div'); mask.id = 'mihomo-control-mask'
     mask.innerHTML = `<div class="mihomo-control"><div class="mi-head"><div><h2>Mihomo 控制中心</h2><div class="mi-help">把常用操作放到这里，专业人员仍可直接编辑 config.yaml ${info('所有操作只连接本机 127.0.0.1，不会把控制接口暴露到局域网。')}</div></div><button class="mi-close">×</button></div><div class="mi-content"><div class="mi-status"></div>
@@ -257,12 +324,35 @@
         <div class="mi-card"><strong>本机代理端口 ${info('Windows 系统代理会跟随这里的端口。默认 17901，也可以改成常用的 7891。')}</strong><div class="mi-row"><input class="mi-input" type="number" min="1" max="65535" inputmode="numeric" data-network-port><button class="mi-button" data-network-port-save>保存端口</button></div><div class="mi-help">修改前会停止代理，保存后重新打开代理服务。</div></div>
         <div class="mi-card"><strong>桌面快捷方式 ${info('不会在启动时自动创建。点击后创建当前工具的快捷方式，并使用 Mihomo 图标。')}</strong><button class="mi-button" data-create-shortcut>创建 Zashboard 快捷方式</button><div class="mi-help">快捷方式只启动本目录的 MihomoLauncher.exe。</div></div>
       </div>
-      <h3>订阅导入 ${info('只保存导入的节点，不保存订阅链接。更换订阅时重新粘贴地址或选择本地文件。')}</h3>
+      <h3>订阅导入 ${info('一次性导入不保存链接。手动更换订阅后，原自动更新将关闭。')}</h3>
       <div class="mi-card">
         <div class="mi-saved" data-saved-subscription aria-live="polite">正在读取订阅…</div>
         <div class="mi-import-row file-row"><select class="mi-select" data-import-kind aria-label="订阅类型"><option value="normal">普通 Clash / Mihomo</option><option value="wms">WMSXWD 专用订阅（自动补地址映射）</option></select><input class="mi-input" type="file" accept=".yaml,.yml,text/yaml,text/plain" data-import-file></div>
         <div class="mi-import-row url-row"><input class="mi-input" type="password" autocomplete="off" placeholder="或粘贴 HTTPS / HTTP 订阅地址" aria-label="订阅地址" data-import-url><button class="mi-button primary" data-import>导入订阅</button></div>
         <label class="mi-help"><input type="checkbox" data-allow-http> 我已确认 HTTP 订阅会让沿途网络看到 token 和节点凭据，仅允许本次原地址请求</label>
+        <div class="mi-auto">
+          <div class="mi-rules"><b data-auto-label>自动更新未开启</b>
+            <button class="mi-button" data-auto-now hidden>立即刷新</button>
+            <button class="mi-button" data-auto-off hidden>关闭并清除凭据</button>
+          </div>
+          <div data-auto-status class="mi-help" role="status"></div>
+          <details data-auto-details>
+            <summary data-auto-setup>设置自动更新</summary>
+            <div data-auto-wms hidden>
+              <div class="mi-egress-row type-row">
+                <input class="mi-input" type="email" autocomplete="off" aria-label="WMSXWD 邮箱" placeholder="WMSXWD 邮箱" data-auto-email>
+                <input class="mi-input" type="password" autocomplete="new-password" aria-label="WMSXWD 密码" placeholder="WMSXWD 密码" data-auto-password>
+              </div>
+              <div class="mi-help">通过 ali.xiajunhuagong.cn 登录，每次向服务商领取新链接。默认只加密保存登录会话。</div>
+              <label class="mi-help"><input type="checkbox" data-auto-renew> 同时加密保存邮箱和密码，会话过期时自动重新登录</label>
+              <label class="mi-help"><input type="checkbox" data-auto-http> 允许本次及以后直连服务商返回的 HTTP 原址。沿途网络可读取订阅令牌和节点凭据。</label>
+            </div>
+            <div class="mi-help" data-auto-normal>在上方填写可重复使用的 HTTPS 订阅地址。WMSXWD 请先切换上方的订阅类型。</div>
+            <div class="mi-rules"><label>每 <input class="mi-input" type="number" min="1" max="168" value="3" data-auto-hours> 小时检查</label>
+              <button class="mi-button primary" data-auto-enable>立即更新并开启</button></div>
+            <div class="mi-help">仅当前 Windows 用户加密保存会话或链接。服务运行时自动检查，服务商建议更短间隔时采用较短值。更新节点后热加载，保留 ISP、住宅代理和分流规则。</div>
+          </details>
+        </div>
       </div>
       <h3>ISP / 住宅代理 ${info('保存后可在 AI 链路选择出口。移除最后一个出口后，AI 回到 VPN 单跳。')}</h3>
       <div class="mi-card" data-egress-form>
@@ -302,7 +392,8 @@
     for (const name of ['tun', 'lan']) mask.querySelector(`[data-network="${name}"]`).onclick = () => { const current = name === 'tun' ? state.network?.tun === true : state.network?.allowLan === true; networkSetting(name, !current) }
     mask.querySelector('[data-network-port-save]').onclick = () => networkSetting('port', Number(mask.querySelector('[data-network-port]').value))
     mask.querySelector('[data-create-shortcut]').onclick = async () => { try { const result=await api('/api/shortcut',{method:'POST',body:'{}'}); message(result.message || '已创建桌面快捷方式') } catch (error) { message(error.message, true) } }
-    mask.querySelector('[data-import]').onclick = async () => { try { const file = mask.querySelector('[data-import-file]').files[0]; const url = mask.querySelector('[data-import-url]').value.trim(); if (!file && !url) throw new Error('请选择 YAML 文件或填写订阅地址'); const data = file ? await file.text() : url; let mode = 'file'; let allowHttp = false; if (!file) { const parsed = new URL(url); if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('只接受 HTTP 或 HTTPS 原始地址'); mode = parsed.protocol === 'http:' ? 'http' : 'https'; allowHttp = mode === 'http' && mask.querySelector('[data-allow-http]').checked; if (mode === 'http' && !allowHttp) throw new Error('HTTP 订阅请先勾选风险确认'); } await stopBeforeEdit(); message('正在导入，请稍候'); const result = await api('/api/import', { method: 'POST', body: JSON.stringify({ mode, kind: mask.querySelector('[data-import-kind]').value, data, allowHttp }) }); subscriptionChanged = true; if (!mask) return; mask.querySelector('[data-import-url]').value = ''; mask.querySelector('[data-import-file]').value = ''; mask.querySelector('[data-allow-http]').checked = false; message(`${result.message || '导入完成'}，请重新打开代理服务`); await refresh('subscription') } catch (error) { message(error.message, true) } }
+    setupSubscription(mask)
+    mask.querySelector('[data-import]').onclick = async () => { try { if (state?.subscriptionUpdate?.enabled && !window.confirm('导入成功后会关闭原自动更新并清除旧凭据，继续吗？')) return; const file = mask.querySelector('[data-import-file]').files[0]; const url = mask.querySelector('[data-import-url]').value.trim(); if (!file && !url) throw new Error('请选择 YAML 文件或填写订阅地址'); const data = file ? await file.text() : url; let mode = 'file'; let allowHttp = false; if (!file) { const parsed = new URL(url); if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('只接受 HTTP 或 HTTPS 原始地址'); mode = parsed.protocol === 'http:' ? 'http' : 'https'; allowHttp = mode === 'http' && mask.querySelector('[data-allow-http]').checked; if (mode === 'http' && !allowHttp) throw new Error('HTTP 订阅请先勾选风险确认'); } await stopBeforeEdit(); message('正在导入，请稍候'); const result = await api('/api/import', { method: 'POST', body: JSON.stringify({ mode, kind: mask.querySelector('[data-import-kind]').value, data, allowHttp }) }); subscriptionChanged = true; if (!mask) return; mask.querySelector('[data-import-url]').value = ''; mask.querySelector('[data-import-file]').value = ''; mask.querySelector('[data-allow-http]').checked = false; message(`${result.message || '导入完成'}，请重新打开代理服务`); await refresh('subscription') } catch (error) { message(error.message, true) } }
     const provider = mask.querySelector('[data-egress-name]')
     const raw = mask.querySelector('[data-egress-raw]')
     const save = mask.querySelector('[data-egress-save]')

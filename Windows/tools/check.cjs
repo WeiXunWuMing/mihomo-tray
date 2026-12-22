@@ -38,6 +38,10 @@ async function testPanel() {
   assert.deepEqual(calls,['/api/state'])
   assert.doesNotMatch(get('div').innerHTML,/data-github-token/)
   assert.match(get('[data-saved-subscription]').textContent,/WMSXWD.*36/)
+  assert.equal(get('[data-auto-wms]').hidden,false)
+  assert.equal(get('[data-auto-now]').hidden,true)
+  assert.equal(get('[data-auto-off]').hidden,true)
+  assert.equal(get('[data-auto-details]').hidden,false)
   assert.equal(get('[data-egress-type]').value,'socks5')
   assert.equal(get('[data-egress-server]').value,profile.server)
   for(const field of ['user','pass']){
@@ -70,6 +74,10 @@ async function testPanel() {
   assert.equal(get('[data-install-software]').disabled,false)
   assert.equal(get('[data-install-core]').disabled,true)
   await get('[data-install-software]').onclick()
+  get('[data-import-kind]').value='normal'
+  get('[data-import-kind]').onchange()
+  assert.equal(get('[data-auto-wms]').hidden,true)
+  assert.equal(get('[data-auto-normal]').hidden,false)
 }
 
 async function test() {

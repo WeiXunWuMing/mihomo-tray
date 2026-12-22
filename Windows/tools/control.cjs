@@ -116,12 +116,21 @@ function run(command, args, input = '', timeout = 30000) {
       clearTimeout(timer)
       resolve({ code: code ?? 1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') })
     })
-    if (input) child.stdin.end(input); else child.stdin.end()
+    child.stdin.on('error', reject)
+    child.stdin.end(input)
   })
 }
 
 async function requireStopped() {
   if (await controllerAlive()) throw new Error('请先关闭代理服务，再修改订阅或配置')
+}
+
+function replaceConfig(content) {
+  const temp = path.join(privateDir, 'config-' + crypto.randomUUID() + '.tmp')
+  try {
+    fs.writeFileSync(temp, content, { flag: 'wx' })
+    fs.renameSync(temp, configFile)
+  } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp) }
 }
 
 async function writeConfig(content, expected) {
@@ -130,11 +139,133 @@ async function writeConfig(content, expected) {
   const result = await run(mihomo, ['-t', '-d', root, '-f', '-'], content, 20000)
   if (result.code !== 0) throw new Error(expected ? '分流规则校验失败，已保留原配置' : `内核校验失败：${(result.stderr || result.stdout).trim().slice(-500)}`)
   if (expected && fs.readFileSync(configFile, 'utf8') !== expected) throw new Error('本地配置已更改，请重新检查')
-  const temp = path.join(privateDir, `config-${crypto.randomUUID()}.tmp`)
+  replaceConfig(content)
+}
+
+async function protectSource(value, decrypt=false) {
+  const input = decrypt ? value : Buffer.from(JSON.stringify(value)).toString('base64')
+  const operation = decrypt ? 'Unprotect' : 'Protect'
+  const command = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; " +
+    "$b=[Convert]::FromBase64String([Console]::In.ReadToEnd()); " +
+    "[Console]::Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::"+operation+"($b,$null,'CurrentUser')))"
+  const result = await run(path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe'),
+    ['-NoProfile','-NonInteractive','-Command',command],input,12000)
+  if (result.code || !result.stdout) throw new Error('本机凭据保护失败')
+  return decrypt ? JSON.parse(Buffer.from(result.stdout,'base64').toString('utf8')) : result.stdout
+}
+
+function refreshStatus() {
+  const r = readProfileState().refresh
+  if (!r) return {enabled:false}
+  const {hours, last, next, note, failed, allowHttp, renew} = r
+  return {enabled:true, hours, last, next, note, failed, allowHttp, renew}
+}
+
+function checkRefresh(ok,message) {
+  if (!ok) throw Object.assign(new Error(message),{safe:true})
+}
+
+async function applyNodes(current,plan,next,original) {
+  const owned = engine
+  const live = await controllerAlive()
+  checkRefresh(!live || owned,'当前内核由外部启动，请先关闭后再更新')
+  checkRefresh(!owned || live,'内核尚未就绪')
+  const call = async (resource,options={})=>{
+    const res = await fetch('http://127.0.0.1:19091/'+resource,{
+      ...options, headers:{Authorization:'Bearer '+readSecret(),'Content-Type':'application/json'},
+      signal:AbortSignal.timeout(12000),redirect:'error'
+    })
+    if (!res.ok) throw new Error('内核拒绝更新')
+    return res
+  }
+  const reload = payload => call('configs?force=false',{method:'PUT',body:JSON.stringify({payload})})
+  const {content,config} = plan
+  if (content) {
+    checkRefresh(Buffer.byteLength(content)<=maxBody,'配置超过大小限制')
+    const result = await run(mihomo,['-t','-d',root,'-f','-'],content,20000)
+    checkRefresh(result.code===0,'新节点未通过内核校验')
+    if (live) {
+      const {proxies} = await (await call('proxies')).json()
+      for (const group of config['proxy-groups']) {
+        const selected = proxies[group.name]?.now
+        if (group.name==='🔒 WMSXWD 客户端' && proxies[group.name]?.hidden && selected==='🚀 节点选择') continue
+        if (selected && selected!=='DIRECT' && group.type==='select' && !group.proxies.includes(selected))
+          checkRefresh(false,'当前选择的节点已移除，请切换节点后再更新')
+      }
+    }
+  }
+  checkRefresh(owned===engine && current===fs.readFileSync(configFile,'utf8') &&
+    JSON.stringify(original)===JSON.stringify(readProfileState()),'配置已更改，请重新更新')
+  if (content) replaceConfig(content)
   try {
-    fs.writeFileSync(temp, content, { flag: 'wx' })
-    fs.renameSync(temp, configFile)
-  } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp) }
+    if (content && live) await reload(content)
+    saveProfileState(next)
+  } catch (e) {
+    if (content && fs.readFileSync(configFile,'utf8')===content) {
+      replaceConfig(current)
+      if (live && owned===engine) {
+        try { await reload(current) }
+        catch { checkRefresh(false,'已恢复原文件，内核状态待确认，请检查代理服务') }
+      }
+    }
+    throw e
+  }
+}
+
+async function refreshSubscription(body) {
+  const original = readProfileState()
+  const saved = original.refresh
+  const setup = body.action==='enable'
+  if (body.action==='disable') {
+    delete original.refresh
+    saveProfileState(original)
+    return '已关闭自动更新并清除保存的订阅凭据'
+  }
+  checkRefresh(setup || (body.action==='refresh' && saved),'请先设置自动更新')
+  const {fetchSubscription,loadWmsMap,refreshPlan,nodeId} = require(importScript)
+  const hours = setup ? body.hours : saved.hours
+  checkRefresh(Number.isInteger(hours) && hours>=1 && hours<=168,'更新间隔为 1 至 168 小时')
+  let source
+  if (setup) {
+    if (body.kind==='wms') {
+      checkRefresh(typeof body.email==='string' && /^\S+@\S+\.\S+$/.test(body.email) && typeof body.password==='string' && body.password.length>0,'请填写服务商邮箱和密码')
+      source={kind:'wms',email:body.email,password:body.password,allowHttp:body.allowHttp===true,renew:body.renew===true}
+    } else {
+      checkRefresh(body.kind==='normal' && typeof body.url==='string' && /^https:\/\//i.test(body.url),'请填写可重复使用的 HTTPS 订阅地址')
+      source={kind:'normal',url:body.url}
+    }
+  }
+  try {
+    const current = fs.readFileSync(configFile,'utf8')
+    if (!setup) {
+      checkRefresh(saved.id===nodeId(yaml.parse(current)),'本机节点已被手动替换，请重新设置自动更新')
+      source=await protectSource(saved.sealed,true)
+    }
+    const wms=source.kind==='wms'
+    const {text,hours:hint}=await fetchSubscription(source)
+    const mapping=wms ? (await loadWmsMap()).hosts : {}
+    const plan=refreshPlan(current,text,wms,mapping)
+    if (!source.renew) {delete source.email; delete source.password}
+    const sealed = !setup && !wms ? saved.sealed : await protectSource(source)
+    const last=Date.now()
+    const next=last+Math.min(hours,Number.isInteger(hint) && hint>0 ? hint : hours)*3600000
+    const note=plan.info.nodes+' 个节点 · '+plan.note+(wms?' · 映射 '+plan.info.mapped:'')
+    await applyNodes(current,plan,{...original,
+      subscription:{kind:source.kind,mode:'auto',savedAt:new Date(last).toISOString()},
+      refresh:{hours,last,next,note,id:plan.id,sealed,allowHttp:source.allowHttp,renew:source.renew}
+    },original)
+    return note
+  } catch (e) {
+    const note = e.safe===true ? e.message : '更新失败，请检查网络、凭据和订阅内容'
+    if (!setup && JSON.stringify(original)===JSON.stringify(readProfileState())) {
+      const pause = [401,403,404,410].includes(e.status) || /重新设置|登录失败/.test(note)
+      saved.next = pause ? null : Date.now()+3600000
+      saved.failed = true
+      saved.note = note
+      saveProfileState(original)
+    }
+    throw new Error(note)
+  }
 }
 
 async function runImport(mode, kind, data, allowHttp = false) {
@@ -440,6 +571,7 @@ async function state() {
   return {
     configured: fs.existsSync(configFile),
     routeUpdates: true,
+    subscriptionUpdate: refreshStatus(),
     updates: { ...updates.status(), auto:!!settings.checkUpdates, note:updateNote, busy:updating },
     engineRunning: Boolean(engine && !engine.killed) || await controllerAlive(),
     engineOwned: Boolean(engine && !engine.killed),
@@ -457,6 +589,7 @@ async function handle(request, response) {
   const url = new URL(request.url, 'http://127.0.0.1')
   const editingRequest = request.method === 'POST' && url.pathname !== '/api/update/install'
   if (updating && url.pathname !== '/api/state') return sendJson(response, 409, {error:'更新中，请稍候'})
+  if (editingRequest && editing) return sendJson(response, 409, {error:'已有操作进行中，请稍候'})
   if (editingRequest) editing++
   try {
     if (request.method === 'GET' && url.pathname === '/api/update/check') {
@@ -482,7 +615,18 @@ async function handle(request, response) {
         return sendJson(response, 202, {ok:true})
       } catch (e) { updating = false; throw e }
     }
-    if (request.method === 'POST' && url.pathname === '/api/config') { await writeConfig(body.content); sendJson(response, 200, { ok: true }); return }
+    if (request.method === 'POST' && url.pathname === '/api/config') {
+      await writeConfig(body.content)
+      const profile = readProfileState()
+      if (profile.refresh && profile.refresh.id!==require(importScript).nodeId(yaml.parse(body.content))) {
+        delete profile.refresh
+        saveProfileState(profile)
+      }
+      return sendJson(response, 200, { ok: true })
+    }
+    if (request.method === 'POST' && url.pathname === '/api/subscription') {
+      return sendJson(response, 200, {message:await refreshSubscription(body)})
+    }
     if (request.method === 'POST' && url.pathname === '/api/import') { sendJson(response, 200, { ok: true, message: await runImport(body.mode, body.kind, body.data, body.allowHttp === true) }); return }
     if (request.method === 'POST' && url.pathname === '/api/egress/parse') { const { parseEgress } = require(importScript); sendJson(response, 200, { value: parseEgress(body) }); return }
     if (request.method === 'POST' && url.pathname === '/api/egress') { sendJson(response, 200, { ok: true, message: await saveEgress(body) }); return }
@@ -535,6 +679,15 @@ async function syncSystemProxy() {
     if (!alive && settings.systemProxyEnabled) { setSystemProxy(false, settings); saveSettings(settings) }
   } catch {} finally { proxySyncBusy = false }
 }
+// Only the helper that owns the running core schedules downloads. Skip missed intervals on wake.
+setInterval(async () => {
+  if (!engine || engine.killed || editing || updating || retired) return
+  const due = readProfileState().refresh?.next
+  if (!due || due>Date.now()) return
+  editing++
+  try { await refreshSubscription({action:'refresh'}) }
+  catch {} finally { editing-- }
+}, 30000).unref()
 let proxySyncTimer = setInterval(syncSystemProxy, 1200)
 syncSystemProxy()
 function cleanup() { if (retired) return; clearInterval(proxySyncTimer); const settings = loadSettings(); if (settings.systemProxyEnabled) { try { setSystemProxy(false, settings); saveSettings(settings) } catch {} }; stopStats(); if (engine) engine.kill(); server.close() }
