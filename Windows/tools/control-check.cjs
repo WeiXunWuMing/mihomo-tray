@@ -69,6 +69,9 @@ async function request(pathname, tokenValue, checkId) {
     assert.deepEqual((await request('/api/state', token)).body.saved.egress, {})
     assert.equal((await request('/api/rules/token', token)).status, 404)
     fs.writeFileSync(path.join(privateDir, 'rules-state.json'), '{"revision":"outdated"}')
+    const directFile = path.join(privateDir,'direct.yaml')
+    const empty = {'direct.yaml':'rules: []'}
+    fs.writeFileSync(directFile,empty['direct.yaml'])
     const ispFile=path.join(privateDir,'isp.yaml')
     const source='rules:\n  - DOMAIN-SUFFIX,ippure.com,ISP\n  - DOMAIN-SUFFIX,ippure.com,REJECT'
     fs.writeFileSync(ispFile, source)
@@ -79,7 +82,8 @@ async function request(pathname, tokenValue, checkId) {
     assert.equal(changed.body.changed.length, 3)
     assert.ok(changed.body.updateAvailable && changed.body.checkId)
     fs.unlinkSync(path.join(privateDir, 'changed'))
-    const config=yaml.parse(fs.readFileSync(path.join(__dirname,'template.yaml'),'utf8'))
+    // Simulate an older installation without the newly bundled rules.
+    const config=yaml.parse(mergeRoutes(fs.readFileSync(path.join(__dirname,'template.yaml'),'utf8'),empty).content)
     config.proxies=[]
     importNodes(JSON.stringify({proxies:[{name:'test',type:'anytls',server:'192.0.2.8',password:'mock',port:443}]}),config)
     for (const name of ['ISP','住宅']) setExit(config,{name,type:'socks5',server:'192.0.2.9',port:1080})
@@ -108,40 +112,47 @@ async function request(pathname, tokenValue, checkId) {
     assert.deepEqual((await check()).body.changed,['other.example → ISP'])
     fs.writeFileSync(ispFile,source)
     assert.equal((await check()).body.updateAvailable,false)
-    const steamFile = path.join(privateDir,'steam.yaml')
-    const steamCheck = () => request('/api/rules/check?steam=1',token)
-    const steamLines = ['GEOSITE,steam,DIRECT','DOMAIN,steamdeck-images.steamos.cloud,DIRECT']
-    const steamBytes = yaml.stringify({rules:steamLines})
-    assert.equal((await steamCheck()).status,400)
-    fs.writeFileSync(steamFile,steamBytes)
-    assert.equal((await check()).body.updateAvailable,false)
-    assert.equal((await request('/api/state',token)).body.saved.steamDirect,false)
-    const preview = (await steamCheck()).body
-    assert.match(preview.changed[0],/开启 Steam/)
+    const lines = ['GEOSITE,steam,DIRECT','DOMAIN,steamdeck-images.steamos.cloud,DIRECT']
+    const bytes = yaml.stringify({rules:lines})
+    const remote = {'direct.yaml':bytes}
+    fs.unlinkSync(directFile)
+    assert.equal((await check()).status,400)
+    fs.writeFileSync(directFile,bytes)
+    const preview = (await check()).body
+    assert.match(preview.changed[0],/steam.*DIRECT/)
     assert.equal(fs.readFileSync(file,'utf8'),after)
-    fs.writeFileSync(steamFile,steamBytes+'  - DOMAIN-SUFFIX,counter-strike.net,DIRECT\n')
-    assert.equal((await apply(preview.checkId)).body.result.steamDirect,true)
-    assert.equal((await request('/api/state',token)).body.saved.steamDirect,true)
-    const withSteam = fs.readFileSync(file,'utf8')
+    fs.writeFileSync(directFile,bytes+'  - DOMAIN-SUFFIX,counter-strike.net,DIRECT\n')
+    assert.equal((await apply(preview.checkId)).status,200)
+    const installed = fs.readFileSync(file,'utf8')
     const expected = yaml.parse(after)
-    expected.rules.splice(expected.rules.indexOf('RULE-SET,download,📥 下载节点'),0,...steamLines)
-    const actual = yaml.parse(withSteam)
-    assert.ok(actual['x-kit-steam'])
-    delete actual['x-kit-steam']
+    expected.rules.splice(expected.rules.indexOf('RULE-SET,download,📥 下载节点'),0,...lines)
+    const actual = yaml.parse(installed)
+    assert.equal(actual['x-kit-direct'].count,lines.length)
+    const legacy = {...actual,'x-kit-steam':actual['x-kit-direct'].hash}
+    delete legacy['x-kit-direct']
+    delete actual['x-kit-direct']
     assert.deepEqual(actual,expected)
+    assert.deepEqual(mergeRoutes(yaml.stringify(legacy),remote).changed,[])
     const revise = (await check()).body
-    assert.match(revise.changed[0],/更新 Steam/)
+    assert.match(revise.changed[0],/counter-strike.net.*DIRECT/)
     assert.equal((await apply(revise.checkId)).status,200)
     assert.equal((await check()).body.updateAvailable,false)
+    const upgraded = mergeRoutes(yaml.stringify(legacy),{'direct.yaml':fs.readFileSync(directFile)})
+    assert.deepEqual(yaml.parse(upgraded.content),yaml.parse(fs.readFileSync(file,'utf8')))
     for (const bad of ['MATCH,DIRECT','DOMAIN-SUFFIX,chatgpt.com,DIRECT','DOMAIN,steamstatic.com,ISP',
       'DOMAIN-SUFFIX,akamaihd.net,DIRECT','DOMAIN,steamstatic.com.example.org,DIRECT']) {
-      assert.throws(()=>mergeRoutes(after,{'steam.yaml':steamBytes+'  - '+bad+'\n'},true),/steam.yaml/)
+      assert.throws(()=>mergeRoutes(after,{'direct.yaml':bytes+'  - '+bad+'\n'}),/direct.yaml/)
     }
-    assert.throws(()=>mergeRoutes(withSteam.replace('steamdeck-images','edited'),{},false),/手动修改/)
-    assert.throws(()=>mergeRoutes(after.replace('RULE-SET,download,📥 下载节点','MATCH,REJECT'),{'steam.yaml':steamBytes},true),/下载规则位置/)
-    fs.unlinkSync(steamFile)
-    const disable = (await request('/api/rules/check?steam=0',token)).body
-    assert.equal((await apply(disable.checkId)).body.result.steamDirect,false)
+    assert.throws(()=>mergeRoutes(installed.replace('steamdeck-images','edited'),remote),/手动修改/)
+    assert.throws(()=>mergeRoutes(yaml.stringify(legacy).replace('steamdeck-images','edited'),remote),/手动修改/)
+    assert.throws(()=>mergeRoutes(after.replace('RULE-SET,download,📥 下载节点','MATCH,REJECT'),remote),/下载规则位置/)
+    const manual = yaml.parse(after)
+    manual.rules.unshift(lines[0])
+    const dedup = mergeRoutes(yaml.stringify(manual),remote)
+    assert.equal(yaml.parse(dedup.content).rules.filter(r=>r===lines[0]).length,1)
+    assert.deepEqual(yaml.parse(mergeRoutes(dedup.content,empty).content),manual)
+    fs.writeFileSync(directFile,empty['direct.yaml'])
+    assert.equal((await apply((await check()).body.checkId)).status,200)
     assert.deepEqual(yaml.parse(fs.readFileSync(file,'utf8')),yaml.parse(after))
     const more={'residential.yaml':source.replaceAll('ippure.com','home.example').replace(',ISP',',住宅'),
       'ai.yaml':source.replaceAll('ippure.com','ai.example').replace(',ISP',',🤖 AI 链路')}
@@ -158,7 +169,7 @@ async function request(pathname, tokenValue, checkId) {
     assert.equal((await apply((await check()).body.checkId)).status,400)
     assert.equal(fs.readFileSync(file,'utf8'),invalid)
     assert.deepEqual(fs.readFileSync(download),original)
-    console.log('PASS: masked profiles, Steam opt-in, updates and removal, ISP, residential, AI, drift, validation and rollback')
+    console.log('PASS: masked profiles, ordinary rule updates, R14 migration, removal, ISP, residential, AI, drift, validation and rollback')
   } finally {
     child.kill()
     await new Promise(resolve => setTimeout(resolve, 100))

@@ -2,12 +2,10 @@
 
 const yaml = require('yaml')
 const targets = { isp: 'ISP', residential: '住宅', ai: '🤖 AI 链路' }
-const files = Object.keys(targets).map(key => key + '.yaml')
-const steamRule = 'GEOSITE,steam,DIRECT'
-const steamRoots = ['steamos.cloud', 'steamdeck.com', 'steamserver.net', 'steampowered.com', 'steamcommunity.com',
+const files = ['direct.yaml', ...Object.keys(targets).map(key => key + '.yaml')]
+const directRoots = ['steamos.cloud', 'steamdeck.com', 'steamserver.net', 'steampowered.com', 'steamcommunity.com',
   'steamusercontent.com', 'steamcontent.com', 'steamstatic.com', 'valvesoftware.com', 'counter-strike.net',
   'steam-chat.com', 'steam-api.com', 'steamgames.com', 'steamchina.com', 'steam.tv', 's.team']
-const steamEnabled = c => Object.hasOwn(c, 'x-kit-steam')
 // YAML comments may be lost during subscription refresh. Refuse to overwrite hand edits.
 const fingerprint = lines => require('node:crypto').createHash('sha256').update(JSON.stringify(lines)).digest('hex')
 
@@ -33,46 +31,55 @@ function conditions(bytes, target) {
 }
 
 // The public file may only route Steam hosts. Never import a catch-all or a new destination.
-function steamDomain(line) {
+function directDomain(line) {
   if (typeof line !== 'string') return false
   const match = /^(DOMAIN|DOMAIN-SUFFIX),([a-z0-9.-]{1,253}),DIRECT$/.exec(line)
   if (!match || !match[2].split('.').every(s => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s))) return false
   const host = match[2]
-  return steamRoots.some(base => host === base || host.endsWith('.' + base)) ||
+  return directRoots.some(base => host === base || host.endsWith('.' + base)) ||
     (match[1] === 'DOMAIN' && /^steam[a-z0-9-]+\.(akamaized\.net|akamaihd\.net)$/.test(host))
 }
 
-function mergeSteam(doc, c, enabled, bytes, changed) {
-  const active = steamEnabled(c)
-  if (!active && !enabled) return
+function mergeDirect(doc, c, bytes, changed) {
+  let next
+  try {
+    const data = yaml.parse(bytes.toString(), {maxAliasCount:0, logLevel:'silent'})
+    next = data.rules
+    if (Object.keys(data).length !== 1 || !Array.isArray(next) || next.length > 128 ||
+        !next.every(line => line === 'GEOSITE,steam,DIRECT' || directDomain(line)) ||
+        new Set(next).size !== next.length) throw new Error()
+  } catch { throw new Error('direct.yaml 格式无效或包含未经允许的直连规则') }
+
+  const legacy = Object.hasOwn(c,'x-kit-steam')
+  const managed = Object.hasOwn(c,'x-kit-direct')
+  if (!legacy && !managed && !next.length) return
   const rules = doc.get('rules')
   const at = c.rules?.indexOf('RULE-SET,download,📥 下载节点') ?? -1
-  const start = c.rules?.indexOf(steamRule) ?? -1
   if (at < 0 || !yaml.isSeq(rules) || c.rules.indexOf('RULE-SET,game-download,REJECT') <= at) {
     throw new Error('缺少标准下载规则位置，已保留原配置')
   }
-  const before = active ? c.rules.slice(start, at) : []
-  if (active && (start < 0 || start >= at || fingerprint(before) !== c['x-kit-steam'])) {
-    throw new Error('Steam 直连区段已手动修改，请核对规则，已保留原配置')
+  // R14 stamped the same lines with only a digest, starting at the Steam category.
+  const { count, hash } = legacy
+    ? { count: at - c.rules.indexOf('GEOSITE,steam,DIRECT'), hash: c['x-kit-steam'] }
+    : managed ? c['x-kit-direct'] || {} : { count: 0 }
+  const before = c.rules.slice(at-count, at)
+  if ((legacy || managed) && ((legacy && managed) || !Number.isInteger(count) ||
+      count < 1 || count > at || fingerprint(before) !== hash)) {
+    throw new Error('直连规则已手动修改，请核对规则，已保留原配置')
   }
-  if (!active && start >= 0) throw new Error('已有手写的 Steam 直连规则，请先移除该行再启用同步')
-  let next = []
-  if (enabled) {
-    try {
-      const data = yaml.parse(bytes.toString(), {maxAliasCount:0, logLevel:'silent'})
-      next = data.rules
-      if (Object.keys(data).length !== 1 || !Array.isArray(next) || next.length > 128 ||
-          next[0] !== steamRule || !next.slice(1).every(steamDomain) || new Set(next).size !== next.length) throw new Error()
-    } catch { throw new Error('steam.yaml 格式无效，只允许 Steam 直连规则') }
-  }
+  // Never take ownership of identical rules the user wrote above the download sets.
+  const manual = new Set(c.rules.slice(0, at-count))
+  next = next.filter(line => !manual.has(line))
   if (JSON.stringify(before) === JSON.stringify(next)) return
-  rules.items.splice(at - before.length, before.length, ...next.map(line => doc.createNode(line)))
-  if (enabled) doc.set('x-kit-steam', fingerprint(next))
-  else doc.delete('x-kit-steam')
-  changed.push(enabled ? (active ? '更新' : '开启') + ' Steam 直连 · ' + next.length + ' 条，优先于下载' : '关闭 Steam 直连')
+  rules.items.splice(at-count, count, ...next.map(line => doc.createNode(line)))
+  if (legacy) doc.delete('x-kit-steam')
+  if (next.length) doc.set('x-kit-direct', doc.createNode({count:next.length, hash:fingerprint(next)}))
+  else doc.delete('x-kit-direct')
+  changed.push(next.length ? next.slice(0,3).map(line => line.split(',')[1]).join('、') +
+    (next.length > 3 ? ' 等 ' + next.length + ' 条' : '') + ' → DIRECT' : '清空同步的直连规则')
 }
 
-function mergeRoutes(content, remote, steam) {
+function mergeRoutes(content, remote) {
   const doc = yaml.parseDocument(content, { logLevel: 'silent' })
   if (doc.errors.length) throw new Error('无法读取本地分流配置')
   const c = doc.toJS()
@@ -119,7 +126,7 @@ function mergeRoutes(content, remote, steam) {
     }
     if (payload.length) offset += pair.length
   }
-  if (typeof steam === 'boolean') mergeSteam(doc, c, steam, remote['steam.yaml'], changed)
+  if (remote['direct.yaml'] != null) mergeDirect(doc, c, remote['direct.yaml'], changed)
   return { changed, skipped, content: changed.length ? doc.toString({ lineWidth: 0 }) : content }
 }
 
@@ -134,4 +141,4 @@ function syncExit(c, name, enabled) {
   if (enabled && c.rules[index-1] !== route) c.rules.splice(index, 0, route)
 }
 
-module.exports = { files, mergeRoutes, syncExit, steamEnabled }
+module.exports = { files, mergeRoutes, syncExit }

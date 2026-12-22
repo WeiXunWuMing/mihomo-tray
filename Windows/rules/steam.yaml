@@ -1,4 +1,4 @@
-# 仅在本机选择 Steam 直连后合并。内置 GEOSITE,steam 已覆盖商店、社区和常见下载域名。
+# 兼容 R14。R15 起统一由 direct.yaml 维护。
 rules:
   - GEOSITE,steam,DIRECT
   - DOMAIN-SUFFIX,counter-strike.net,DIRECT

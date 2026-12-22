@@ -112,12 +112,6 @@
     root.querySelector('[data-config-save]').disabled = state.engineRunning
     versions(mask)
     const saved = state.saved || {}
-    const steam = root.querySelector('[data-steam-direct]')
-    if (!steam.dataset.pending) steam.checked = saved.steamDirect === true
-    steam.disabled = typeof saved.steamDirect !== 'boolean' || !!steam.dataset.busy
-    root.querySelector('[data-steam-state]').textContent = !state.configured ? '请先导入订阅'
-      : typeof saved.steamDirect !== 'boolean' ? '请先更新控制中心'
-      : saved.steamDirect ? '已启用' : '未启用'
     const subscription = saved.subscription
     const kind = subscription?.kind === 'wms' ? 'WMSXWD' : subscription?.kind === 'normal' ? 'Clash / Mihomo' : '本地配置'
     const auto = state.subscriptionUpdate || {}
@@ -172,22 +166,9 @@
     const check = panel.querySelector('[data-rules-check]')
     const update = panel.querySelector('[data-rules-update]')
     const status = panel.querySelector('[data-rules-status]')
-    const steam = panel.querySelector('[data-steam-direct]')
     let checkId
-    steam.onchange = () => {
-      checkId = null
-      update.disabled = true
-      steam.dataset.pending = steam.checked !== state.saved.steamDirect ? 'yes' : ''
-      status.textContent = steam.dataset.pending ? '还未保存，请检查规则更新并应用' : '尚未检查'
-    }
-    function busy(value) {
-      steam.dataset.busy = value ? 'yes' : ''
-      steam.disabled = value || typeof state?.saved?.steamDirect !== 'boolean'
-      check.disabled = value
-    }
     check.onclick = async () => {
-      busy(true)
-      update.disabled = true
+      check.disabled = update.disabled = true
       checkId = null
       status.textContent = '正在比对 GitHub 下载和分流规则…'
       try {
@@ -195,8 +176,7 @@
           status.textContent = '旧控制中心仍在运行。请关闭流量统计和代理服务，再双击 MihomoLauncher.exe 打开新版。'
           return
         }
-        const choice = steam.dataset.pending ? '?steam=' + (steam.checked ? '1' : '0') : ''
-        const result = await api('/api/rules/check' + choice)
+        const result = await api('/api/rules/check')
         if (!Array.isArray(result.changed)) throw new Error('没有收到规则检查结果')
         checkId = result.checkId
         const count = result.changed.length
@@ -205,27 +185,21 @@
         if (result.skipped?.length) status.textContent += ' · 已跳过未配置的 ' + result.skipped.join('、')
       } catch (error) {
         status.textContent = `检查失败，请重试 · ${error.message}`
-      } finally { busy(false) }
+      } finally { check.disabled = false }
     }
     update.onclick = async () => {
       if (!checkId || update.disabled || !state) return
       if (state.engineRunning && !confirm('应用规则需要停止代理，完成后请重新开启。继续更新吗？')) return
-      busy(true)
-      update.disabled = true
+      check.disabled = update.disabled = true
       status.textContent = '正在应用并校验规则…'
       try {
         await stopBeforeEdit()
         message('')
         const { result } = await api('/api/rules/update', { method: 'POST', body: JSON.stringify({ checkId }) })
-        if (typeof result.steamDirect === 'boolean' && panel === mask) {
-          steam.dataset.pending = ''
-          state.saved.steamDirect = result.steamDirect
-          renderState()
-        }
         status.textContent = `已更新 ${result.files} 项规则，重新开启代理后生效`
       } catch (error) {
         status.textContent = `更新失败 · ${error.message}`
-      } finally { checkId = null; busy(false) }
+      } finally { checkId = null; check.disabled = false }
     }
   }
   const componentNames = { app:'控制中心', launcher:'启动器', mihomo:'Mihomo', zashboard:'Zashboard' }
@@ -390,9 +364,8 @@
         <textarea class="mi-input" rows="2" placeholder="或粘贴完整代理配置、JSON、YAML 或代理链接" aria-label="完整代理配置" data-egress-raw></textarea>
         <div class="mi-row"><button class="mi-button" data-egress-parse>自动识别并填入</button></div>
       </div>
-      <h3>规则与分组 ${info('检查下载、ISP、住宅和 AI 规则。勾选 Steam 直连后也会检查 Steam 规则。代理运行时通过本机代理下载，停止时直连 GitHub。')}</h3>
+      <h3>规则与分组 ${info('检查直连、下载、ISP、住宅和 AI 规则。确认更新后合并到本机 config.yaml，保留个人配置。未配置的出口会跳过。')}</h3>
       <div class="mi-card">
-        <div class="mi-rules"><label><input type="checkbox" data-steam-direct disabled> Steam 直连</label>${info('将 Steam 规则写入 config.yaml，优先于下载规则。只影响进入 Mihomo 的匹配域名，不会启动 UU，也不会接管游戏 UDP。')}<span data-steam-state></span><span class="mi-help">仅本机生效。勾选或取消后，检查并应用规则更新。</span></div>
         <div class="mi-rules"><button class="mi-button" data-rules-check>检查规则更新</button><button class="mi-button primary" data-rules-update disabled>立即更新规则</button><span role="status" class="mi-help" data-rules-status>尚未检查</span></div>
         <div class="mi-help">在“全部 → 节点选择”中可选所有订阅节点。选中“WMSXWD 客户端”后，可在“节点组”内切换专用节点。</div>
       </div>

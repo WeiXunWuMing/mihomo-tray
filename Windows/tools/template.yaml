@@ -239,6 +239,7 @@ rules:
   - DOMAIN-SUFFIX,dl.google.com,REJECT
   - DOMAIN-SUFFIX,dl.l.google.com,📥 下载节点
   - DOMAIN-SUFFIX,dl.l.google.com,REJECT
+  # 打包与在线更新时在此合并 rules/direct.yaml
   - RULE-SET,download,📥 下载节点
   - RULE-SET,download,REJECT
   - RULE-SET,download-extra,📥 下载节点

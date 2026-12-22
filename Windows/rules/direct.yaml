@@ -1,0 +1,6 @@
+# 合并到 config.yaml 的 rules，优先于通用下载规则。
+rules:
+  - GEOSITE,steam,DIRECT
+  - DOMAIN-SUFFIX,counter-strike.net,DIRECT
+  - DOMAIN,steamdeck-images.steamos.cloud,DIRECT
+  - DOMAIN,steamdeck-packages.steamos.cloud,DIRECT

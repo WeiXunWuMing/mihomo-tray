@@ -28,6 +28,11 @@ for (const name of [...appFiles, 'tools/update.pub', 'MihomoLauncher.exe','rules
   assert(fs.lstatSync(source).isFile(),name)
   fs.copyFileSync(source,file(name))
 }
+// Initial imports and online updates use the same rules.
+const { mergeRoutes } = require(path.join(src,'tools/routes.cjs'))
+write('tools/template.yaml',mergeRoutes(read('tools/template.yaml').toString(), {
+  'direct.yaml':fs.readFileSync(path.join(src,'rules/direct.yaml'))
+}).content)
 for (const name of ['rules/.revision','tools/使用说明.txt','tools/check.cjs','tools/port-check.cjs','tools/stats-check.cjs','tools/control-check.cjs']) {
   if (fs.existsSync(file(name))) fs.unlinkSync(file(name))
 }

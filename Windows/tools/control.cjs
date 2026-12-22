@@ -317,7 +317,7 @@ function savedProfiles() {
   const aiGroup = (c['proxy-groups'] || []).find(group => typeof group?.name === 'string' && /AI/.test(group.name) && Array.isArray(group.proxies) && group.proxies.some(value => ['ISP', '\u4f4f\u5b85'].includes(value)))
   const aiDefault = Array.isArray(aiGroup?.proxies) ? aiGroup.proxies.filter(value => ['ISP', '\u4f4f\u5b85'].includes(value)) : []
   const { kind = 'saved-config', savedAt = null } = profile.subscription || {}
-  return { subscription: { kind, savedAt, nodes }, egress, aiDefault, steamDirect: routes.steamEnabled(c) }
+  return { subscription: { kind, savedAt, nodes }, egress, aiDefault }
 }
 
 async function saveNetwork(value) {
@@ -353,14 +353,11 @@ function fetchRule(name, agent) {
   })
 }
 
-async function checkRules(choice) {
+async function checkRules() {
   pendingRules = null
   if (!fs.existsSync(configFile)) throw new Error('请先导入订阅')
-  if (choice !== null && choice !== '1' && choice !== '0') throw new Error('Steam 选项无效')
   const current = fs.readFileSync(configFile, 'utf8')
-  const steam = choice === null ? routes.steamEnabled(yaml.parse(current)) : choice === '1'
   const files = [...ruleFiles, ...routes.files]
-  if (steam) files.push('steam.yaml')
   const proxyEnv = await controllerAlive() ? { HTTPS_PROXY: 'http://127.0.0.1:' + readNetwork().port } : undefined
   const agent = new https.Agent({ proxyEnv, keepAlive: true, maxSockets: 3 })
   const remote = {}
@@ -377,22 +374,22 @@ async function checkRules(choice) {
       changes.push({ name, target, old, bytes })
     }
   }
-  const plan = routes.mergeRoutes(current, remote, steam)
+  const plan = routes.mergeRoutes(current, remote)
   const changed = [...changes.map(item => item.name), ...plan.changed]
   // Bind the update to this config without caching its credentials.
   const hash = crypto.createHash('sha256').update(current).digest('hex')
-  pendingRules = changed.length ? { id: crypto.randomUUID(), changes, remote, hash, steam } : null
+  pendingRules = changed.length ? { id: crypto.randomUUID(), changes, remote, hash } : null
   return { changed, skipped: plan.skipped, updateAvailable: changed.length > 0, checkId: pendingRules?.id }
 }
 
 async function updateRules(checkId) {
   await requireStopped()
   if (!pendingRules || pendingRules.id !== checkId) throw new Error('请重新检查规则更新')
-  const { changes, remote, hash, steam } = pendingRules
+  const { changes, remote, hash } = pendingRules
   pendingRules = null
   const current = fs.readFileSync(configFile, 'utf8')
   if (crypto.createHash('sha256').update(current).digest('hex') !== hash) throw new Error('本地配置已更改，请重新检查')
-  const plan = routes.mergeRoutes(current, remote, steam)
+  const plan = routes.mergeRoutes(current, remote)
   for (const { target, old } of changes) {
     if (old ? !fs.existsSync(target) || !fs.readFileSync(target).equals(old) : fs.existsSync(target)) {
       throw new Error('本地规则已更改，请重新检查')
@@ -416,7 +413,7 @@ async function updateRules(checkId) {
     }
     throw error
   }
-  return { files: changes.length + plan.changed.length, steamDirect: steam }
+  return { files: changes.length + plan.changed.length }
 }
 
 async function createShortcut() {
@@ -604,7 +601,7 @@ async function handle(request, response) {
     if (request.method === 'GET' && url.pathname === '/api/config') { sendJson(response, 200, { content: fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : '' }); return }
     if (request.method === 'GET' && url.pathname === '/api/report') { sendJson(response, 200, fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, 'utf8')) : null); return }
     if (request.method === 'GET' && url.pathname === '/api/network') { sendJson(response, 200, readNetwork()); return }
-    if (request.method === 'GET' && url.pathname === '/api/rules/check') { sendJson(response, 200, await checkRules(url.searchParams.get('steam'))); return }
+    if (request.method === 'GET' && url.pathname === '/api/rules/check') { sendJson(response, 200, await checkRules()); return }
     const body = request.method === 'POST' ? JSON.parse(await readBody(request) || '{}') : null
     if (request.method === 'POST' && url.pathname === '/api/update/install') {
       if (editing || updating || body.confirm !== true) throw new Error('请完成当前操作后确认更新')

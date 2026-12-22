@@ -3,7 +3,7 @@
 当前模板按以下顺序组织规则。
 
 1. 静态下载域名例外
-2. Steam 直连（R14 起仅在本机启用时生效）
+2. 直连规则（包括 Steam 商店、社区和下载）
 3. `RULE-SET,download`
 4. `RULE-SET,download-extra`
 5. `RULE-SET,game-download`
@@ -12,13 +12,15 @@
 8. 原有通用规则
 9. 最终兜底
 
-## Steam 直连
+## 更新分流规则
 
-在「规则与分组」勾选或取消「Steam 直连」，检查更新，确认后再应用。默认关闭，不拉取 Steam 文件。启用后，每次检查都会比对 [steam.yaml](../Windows/rules/steam.yaml) 的 `rules` 列表。内核校验通过后直接写入本机 `private/config.yaml` 的 `rules`，排在通用下载规则集前。仅作用于交给内核的匹配域名，不修改 Windows 例外、游戏加速器或 TUN。
+从 R15 起，进入「设置 → 规则与分组」，点击「检查规则更新」。核对变更后点击「立即更新规则」，再重新开启代理服务。所有安装都会按同一份规则检查，Steam 不需要独立开关。升级控制中心本身不改现有规则。
 
-维护时保留第一行 `GEOSITE,steam,DIRECT`，其后只接受 [routes.cjs](../Windows/tools/routes.cjs) 限定的 Steam 相关域名及精确 CDN 主机，出口固定为 DIRECT，总计最多 128 条。以后调整该文件即可更新名单。内置 GEOSITE 分类使用本地 geosite.dat，规则更新不替换数据库。不要在这里放入任何私人配置。
+[direct.yaml](../Windows/rules/direct.yaml) 的 `rules` 直接合并到本机 `private/config.yaml` 的 `rules`，排在通用下载规则集前。打包时同一份规则会写入新安装的配置模板。只有交给 Mihomo 的匹配流量走 DIRECT，不会启动加速器、修改 Windows 代理例外或开启 TUN。退出 Mihomo 仍会中断经它建立的连接。
 
-本机 `x-kit-steam` 保存托管区段摘要。若手改该区段，同步会停止并保留本地内容。需要完全手动管理时先取消勾选并应用，再添加自己的规则。若已有手写的 `GEOSITE,steam,DIRECT`，可继续手动维护，或先移除该行再启用同步。
+维护时可用 `GEOSITE,steam,DIRECT`，以及 [routes.cjs](../Windows/tools/routes.cjs) 允许的域名和精确 CDN 主机。最多 128 条，发布 `rules: []` 可撤销同步的直连规则。分类数据来自本机 geosite.dat。旧的 steam.yaml 仅保留给 R14。
+
+本机 `x-kit-direct` 记录同步的条数与摘要。旧版 `x-kit-steam` 在规则变化时自动迁移。手动添加的规则请放在同步区段之外。区段发生冲突时更新会停止，保留原配置。
 
 ## 下载与二跳
 
