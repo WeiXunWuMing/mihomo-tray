@@ -3,6 +3,13 @@
 const yaml = require('yaml')
 const targets = { isp: 'ISP', residential: '住宅', ai: '🤖 AI 链路' }
 const files = Object.keys(targets).map(key => key + '.yaml')
+const steamRule = 'GEOSITE,steam,DIRECT'
+const steamRoots = ['steamos.cloud', 'steamdeck.com', 'steamserver.net', 'steampowered.com', 'steamcommunity.com',
+  'steamusercontent.com', 'steamcontent.com', 'steamstatic.com', 'valvesoftware.com', 'counter-strike.net',
+  'steam-chat.com', 'steam-api.com', 'steamgames.com', 'steamchina.com', 'steam.tv', 's.team']
+const steamEnabled = c => Object.hasOwn(c, 'x-kit-steam')
+// YAML comments may be lost during subscription refresh. Refuse to overwrite hand edits.
+const fingerprint = lines => require('node:crypto').createHash('sha256').update(JSON.stringify(lines)).digest('hex')
 
 // Only accept domain conditions. Proxy names, guard rules and priority are local policy.
 function conditions(bytes, target) {
@@ -25,7 +32,47 @@ function conditions(bytes, target) {
   return [...new Set(payload)]
 }
 
-function mergeRoutes(content, remote) {
+// The public file may only route Steam hosts. Never import a catch-all or a new destination.
+function steamDomain(line) {
+  if (typeof line !== 'string') return false
+  const match = /^(DOMAIN|DOMAIN-SUFFIX),([a-z0-9.-]{1,253}),DIRECT$/.exec(line)
+  if (!match || !match[2].split('.').every(s => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s))) return false
+  const host = match[2]
+  return steamRoots.some(base => host === base || host.endsWith('.' + base)) ||
+    (match[1] === 'DOMAIN' && /^steam[a-z0-9-]+\.(akamaized\.net|akamaihd\.net)$/.test(host))
+}
+
+function mergeSteam(doc, c, enabled, bytes, changed) {
+  const active = steamEnabled(c)
+  if (!active && !enabled) return
+  const rules = doc.get('rules')
+  const at = c.rules?.indexOf('RULE-SET,download,📥 下载节点') ?? -1
+  const start = c.rules?.indexOf(steamRule) ?? -1
+  if (at < 0 || !yaml.isSeq(rules) || c.rules.indexOf('RULE-SET,game-download,REJECT') <= at) {
+    throw new Error('缺少标准下载规则位置，已保留原配置')
+  }
+  const before = active ? c.rules.slice(start, at) : []
+  if (active && (start < 0 || start >= at || fingerprint(before) !== c['x-kit-steam'])) {
+    throw new Error('Steam 直连区段已手动修改，请核对规则，已保留原配置')
+  }
+  if (!active && start >= 0) throw new Error('已有手写的 Steam 直连规则，请先移除该行再启用同步')
+  let next = []
+  if (enabled) {
+    try {
+      const data = yaml.parse(bytes.toString(), {maxAliasCount:0, logLevel:'silent'})
+      next = data.rules
+      if (Object.keys(data).length !== 1 || !Array.isArray(next) || next.length > 128 ||
+          next[0] !== steamRule || !next.slice(1).every(steamDomain) || new Set(next).size !== next.length) throw new Error()
+    } catch { throw new Error('steam.yaml 格式无效，只允许 Steam 直连规则') }
+  }
+  if (JSON.stringify(before) === JSON.stringify(next)) return
+  rules.items.splice(at - before.length, before.length, ...next.map(line => doc.createNode(line)))
+  if (enabled) doc.set('x-kit-steam', fingerprint(next))
+  else doc.delete('x-kit-steam')
+  changed.push(enabled ? (active ? '更新' : '开启') + ' Steam 直连 · ' + next.length + ' 条，优先于下载' : '关闭 Steam 直连')
+}
+
+function mergeRoutes(content, remote, steam) {
   const doc = yaml.parseDocument(content, { logLevel: 'silent' })
   if (doc.errors.length) throw new Error('无法读取本地分流配置')
   const c = doc.toJS()
@@ -72,6 +119,7 @@ function mergeRoutes(content, remote) {
     }
     if (payload.length) offset += pair.length
   }
+  if (typeof steam === 'boolean') mergeSteam(doc, c, steam, remote['steam.yaml'], changed)
   return { changed, skipped, content: changed.length ? doc.toString({ lineWidth: 0 }) : content }
 }
 
@@ -86,4 +134,4 @@ function syncExit(c, name, enabled) {
   if (enabled && c.rules[index-1] !== route) c.rules.splice(index, 0, route)
 }
 
-module.exports = { files, mergeRoutes, syncExit }
+module.exports = { files, mergeRoutes, syncExit, steamEnabled }

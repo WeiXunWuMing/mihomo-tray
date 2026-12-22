@@ -172,6 +172,7 @@ async function test() {
   assert.equal(fixture['proxy-groups'][2].proxies[0],'ISP')
   assert.ok(!fixture['proxy-groups'].some(g=>g.proxies.includes('住宅')))
   const seen = [], vpnMock = http.createServer()
+  const localSteam = net.createServer(s => s.once('data', () => s.end('DIRECT')))
   let blocked = false
   vpnMock.on('connect',(req, sock) => {
     sock.on('error',()=>{})
@@ -211,7 +212,10 @@ async function test() {
     const next=mergeRoutes(yaml.stringify(c),source)
     assert.deepEqual(next.changed,['ippure.com → ISP'])
     assert.deepEqual(mergeRoutes(next.content,source).changed,[])
-    Object.assign(c,yaml.parse(next.content))
+    const steamSource = {'steam.yaml': 'rules:\n  - GEOSITE,steam,DIRECT\n  - DOMAIN-SUFFIX,counter-strike.net,DIRECT'}
+    const enabled = mergeRoutes(next.content,steamSource,true)
+    assert.deepEqual(mergeRoutes(enabled.content,steamSource,true).changed,[])
+    Object.assign(c,yaml.parse(enabled.content))
     const detached=structuredClone(c)
     setExit(detached,{name:'ISP',type:'remove'})
     assert.ok(!detached.rules.includes('RULE-SET,kit-isp,ISP') && detached.rules.includes('RULE-SET,kit-isp,REJECT'))
@@ -225,6 +229,11 @@ async function test() {
       'external-controller':host+':'+api, 'external-ui':c['external-ui'],secret:key,
       'geo-auto-update':false, profile:{'store-selected':false}, proxies:c.proxies,
       'proxy-groups':c['proxy-groups'],'rule-providers':c['rule-providers'],rules:c.rules.map(r=>r==='GEOIP,CN,DIRECT'?r+',no-resolve':r),hosts:{'chatgpt.com.example.org':'192.0.2.2'}}
+    const steamPort = await listen(localSteam)
+    const steamHosts = ['store.steampowered.com','steamcommunity.com','steampipe.akamaized.net','www.counter-strike.net']
+    for (const name of steamHosts) cfg.hosts[name] = host
+    // Prevent the ordinary loopback exception from masquerading as a Steam match.
+    cfg.rules.splice(cfg.rules.indexOf('RULE-SET,download,📥 下载节点'),0,'DST-PORT,'+steamPort+',REJECT')
     core=spawn(path.join(root,'mihomo.exe'),['-d',sandbox,'-f','-'],{windowsHide:true,stdio:['pipe','ignore','ignore']})
     core.stdin.end(JSON.stringify(cfg))
     const request = (url, options={})=>fetch(base+url,{headers:{Authorization:'Bearer '+key},signal:AbortSignal.timeout(2000),...options})
@@ -254,13 +263,17 @@ async function test() {
       catch(e){if(expected!=='blocked' || e.code!=='ECONNRESET')throw e}
       const target=(cfg.hosts[domain]||domain)+':'+dstPort
       if (expected!=='blocked' && !data.endsWith(expected))console.log('Unexpected mock response',domain,seen,data.length)
-      if(expected==='blocked'){
+      if (expected==='DIRECT') {
+        assert.ok(data.endsWith('DIRECT') && !seen.length,domain+' did not reach the local Steam test server')
+      } else if(expected==='blocked'){
         assert.ok(!/VPN|ISP/.test(data) && seen.length && seen.every(d=>d==='192.0.2.1:1080'))
       } else {
         assert.ok(data.endsWith(expected),domain+' did not reach '+expected)
         assert.deepEqual(seen,expected==='ISP'?['192.0.2.1:1080',target]:[target])
       }
     }
+    for (const name of steamHosts) await probe(name,'DIRECT',steamPort)
+    await probe('steamcommunity.com.example.org','VPN')
     for(const domain of ['chatgpt.com','api.openai.com','claude.ai','gemini.google.com','chatgpt.com.example.org'])await probe(domain,domain.endsWith('.org')?'VPN':'ISP')
     for(const domain of ['downloads.chatgpt.com','desktop-release.openai.com','downloads.claude.ai','cdn.hf.co','cdn.ea.com','ftp.us.debian.org'])await probe(domain,'VPN')
     await choose('OpenAI / ChatGPT',vpn)
@@ -282,6 +295,7 @@ async function test() {
   } finally {
     if(core && core.exitCode===null && !core.signalCode){const done=once(core,'close');core.kill();await done}
     vpnMock.close()
+    localSteam.close()
     if(path.dirname(sandbox)===root && /^check-[a-zA-Z0-9_-]{6}$/.test(path.basename(sandbox)))fs.rmSync(sandbox,{recursive:true})
   }
 }
