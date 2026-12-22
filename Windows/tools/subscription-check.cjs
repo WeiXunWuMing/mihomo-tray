@@ -13,7 +13,16 @@ const write = (file,value)=>fs.writeFileSync(file,JSON.stringify(value))
 function fixture() {
   const assert=require('node:assert/strict'), fs=require('node:fs'), cp=require('node:child_process')
   const https=require('node:https'), http=require('node:http'), {Readable}=require('node:stream')
-  cp.spawnSync=cmd=>{assert.equal(cmd,'reg.exe');return {status:0,stdout:''}}
+  const registry = {}
+  cp.spawnSync=(cmd,args)=>{
+    if (cmd==='powershell.exe') {assert.match(args.at(-1),/InternetSetOption/);return {status:0}}
+    assert.equal(cmd,'reg.exe')
+    const name=args[3]
+    if(args[0]==='query') return name in registry ? {status:0,stdout:' '+name+' REG_SZ '+registry[name]} : {status:1}
+    if(args[0]==='delete') delete registry[name]
+    else registry[name]=args[args.indexOf('/d')+1]
+    return {status:0}
+  }
   const interval=global.setInterval
   global.setInterval=(cb,t)=>interval(cb,t===30000 ? 200 : t)
   const mode=()=>fs.readFileSync('private/mode','utf8')
@@ -186,8 +195,9 @@ async function test(){
     await sub('enable',{kind:'normal',hours:5,url:'https://example.org/fixture-token'})
     assert.doesNotMatch(read(profile),/fixture-token/)
     await sub('refresh')
-    await request('engine',{enabled:false})
-    await wait(350)
+    const stopped=await request('engine',{enabled:false})
+    assert.equal(stopped.state.windowsProxyEnabled,false)
+    assert.equal(stopped.state.engineRunning,false)
     await request('import',{kind:'normal',mode:'file',data:JSON.stringify({proxies:cfg.proxies.slice(1)})})
     assert.equal((await request('state')).subscriptionUpdate.enabled,false)
     console.log('PASS: DPAPI, one-use URL, session renewal, scheduled refresh, actual hot reload, selections, rollback, import reset')

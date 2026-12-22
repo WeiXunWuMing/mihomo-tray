@@ -24,10 +24,12 @@ async function testPanel() {
   const profile = { configured:true, type:'socks5', server:'example.com', port:1080, hasUsername:true, hasPassword:true }
   const saved = { subscription:{ kind:'wms', nodes:36 }, egress:{ ISP:profile } }
   const subscriptionUpdate = { enabled:false }
+  let windowsProxyEnabled = false
   const fetch = async url => {
     const endpoint = new URL(url).pathname
     calls.push(endpoint)
-    return { ok:true, json:async () => endpoint === '/api/state' ? { saved, subscriptionUpdate, routeUpdates:true } :
+    if (endpoint === '/api/engine') return {ok:true,json:async()=>({state:{engineRunning:false,windowsProxyEnabled,saved}})}
+    return { ok:true, json:async () => endpoint === '/api/state' ? { saved, subscriptionUpdate, routeUpdates:true, engineRunning:true } :
       calls.length === 2 ? { changed:[] } : { changed:['ippure.com → ISP'], checkId:'mock' } }
   }
   require('node:vm').runInNewContext(panelExtension, {
@@ -71,6 +73,14 @@ async function testPanel() {
     assert.equal(get('[data-auto-off]').hidden,false)
     assert.equal(get('[data-import-kind]').value,kind)
   }
+  const toggle = get('[data-setting="engine"]')
+  await toggle.onclick()
+  assert.match(get('.mi-status').textContent,/Windows 手动代理已关闭/)
+  windowsProxyEnabled=true
+  get('mihomo-control-entry').onclick()
+  await new Promise(resolve=>setImmediate(resolve))
+  await toggle.onclick()
+  assert.match(get('.mi-status').textContent,/Windows 手动代理仍开启/)
   const before = { app:{version:'R10'},launcher:{version:'R10'},mihomo:{version:'1'},zashboard:{version:'2'} }
   const update = { local:before, remote:{app:{version:'R11'}}, available:{software:['app'],core:[]}, id:'test',notes:'UI' }
   const vm = { URL, location:{href:'http://127.0.0.1:19091/?mihomoToken=mock'}, window:{addEventListener(){},confirm:()=>false},

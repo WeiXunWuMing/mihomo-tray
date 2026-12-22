@@ -11,7 +11,30 @@ function fixture() {
   const spawn = cp.spawn
   let engine
   cp.spawnSync = (cmd,args) => {
-    if (cmd === 'reg.exe') return {status:0,stdout:''}
+    if (cmd === 'powershell.exe') {
+      assert.match(args.at(-1),/InternetSetOption/)
+      fs.appendFileSync('private/notifications','1')
+      return {status:0}
+    }
+    if (cmd === 'reg.exe') {
+      const file='private/registry.json'
+      const values=JSON.parse(fs.readFileSync(file,'utf8'))
+      const name=args[3]
+      assert(['ProxyEnable','ProxyServer','ProxyOverride'].includes(name))
+      if (args[0]==='query') {
+        const v=values[name]
+        if (v===undefined) return {status:1}
+        return {status:0,stdout:'    '+name+'    '+(name==='ProxyEnable'?'REG_DWORD    0x'+v:'REG_SZ    '+v)+'\r\n'}
+      }
+      if (args[0]==='delete') delete values[name]
+      else {
+        assert.equal(args[0],'add')
+        const value=args[args.indexOf('/d')+1]
+        values[name]=name==='ProxyEnable'?Number(value):value
+      }
+      fs.writeFileSync(file,JSON.stringify(values))
+      return {status:0}
+    }
     assert.equal(args[0],'-t')
     return {status:0}
   }
@@ -52,6 +75,11 @@ async function main(){
   fs.writeFileSync('.isolated-control-test','1')
   fs.mkdirSync('private')
   fs.writeFileSync('private/config.yaml','secret: fake\nmixed-port: 32100\n')
+  const regFile='private/registry.json'
+  const registry=()=>JSON.parse(fs.readFileSync(regFile,'utf8'))
+  const same=!!process.env.TEST_ROLLBACK
+  const prior={ProxyEnable:1,ProxyServer:same?'127.0.0.1:32100':'127.0.0.1:32101',ProxyOverride:'saved.test'}
+  fs.writeFileSync(regFile,JSON.stringify(prior))
   const env={...process.env,MIHOMO_HELPER_PORT:'19194',NODE_OPTIONS:'--require "'+__filename.replaceAll('\\','/')+'"',TEST_RELEASE:release}
   const child=cp.spawn(process.execPath,['tools/control.cjs'],{windowsHide:true,env,stdio:['ignore','ignore','inherit']})
   const api=async (name,body)=>{
@@ -79,7 +107,19 @@ async function main(){
       } else assert.equal(next.updates.local.app.rev,test.app.rev+1)
       assert.equal(fs.readFileSync('starts','utf8').trim().split('\n').length,2)
       assert.equal(fs.readFileSync('private/config.yaml','utf8'),'secret: fake\nmixed-port: 32100\n')
-      await api('engine',{enabled:false})
+      const stopped=await api('engine',{enabled:false})
+      assert.equal(stopped.state.engineRunning,false)
+      assert.equal(stopped.state.windowsProxyEnabled,!same)
+      assert.deepEqual(registry(),{...prior,ProxyEnable:same?0:1})
+      assert.equal(fs.readFileSync('private/notifications','utf8'),'1111')
+      assert(!JSON.parse(fs.readFileSync('private/control-settings.json')).proxyBackup)
+      // A different application taking over during the session must win.
+      await api('engine',{enabled:true})
+      const other={ProxyServer:'127.0.0.1:19999',ProxyEnable:1,ProxyOverride:'external.test'}
+      fs.writeFileSync(regFile,JSON.stringify(other))
+      assert.equal((await api('engine',{enabled:false})).state.windowsProxyEnabled,true)
+      assert.deepEqual(registry(),other)
+      assert.equal(fs.readFileSync('private/notifications','utf8'),'11111')
       console.log('PASS: isolated '+(process.env.TEST_ROLLBACK?'helper rollback':'helper handoff')+' with running engine stub')
       return
     }

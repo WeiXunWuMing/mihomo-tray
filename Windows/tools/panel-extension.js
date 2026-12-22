@@ -387,7 +387,25 @@
     }
     mask.querySelector('.mi-close').onclick = closeSettings
     mask.onclick = event => { if (event.target === mask) closeSettings() }
-    mask.querySelector('[data-setting="engine"]').onclick = async () => { try { const enabled = !state.engineRunning; const result = await api('/api/engine', { method: 'POST', body: JSON.stringify({ enabled }) }); state = result.state; renderState(); message(enabled ? '代理服务已启动' : '代理服务已停止') } catch (error) { message(error.message, true) } }
+    const engineButton = mask.querySelector('[data-setting="engine"]')
+    engineButton.onclick = async () => {
+      if (!state || engineButton.disabled) return
+      engineButton.disabled = true
+      const enabled = !state.engineRunning
+      message(enabled ? '正在启动代理服务…' : '正在停止服务并恢复 Windows 代理设置…')
+      try {
+        const result = await api('/api/engine', { method: 'POST', body: JSON.stringify({ enabled }) })
+        state = result.state
+        renderState()
+        if (enabled) message('代理服务已启动')
+        else if (state.windowsProxyEnabled === false) message('代理服务和 Windows 手动代理已关闭')
+        else if (state.windowsProxyEnabled) message('代理服务已停止，Windows 手动代理仍开启，请检查原代理设置')
+        else message('代理服务已停止，未能确认 Windows 手动代理状态')
+      } catch (error) {
+        try { state = await api('/api/state'); renderState() } catch {}
+        message(error.message, true)
+      } finally { engineButton.disabled = false }
+    }
     for (const name of ['autostart', 'stats']) mask.querySelector(`[data-setting="${name}"]`).onclick = () => { const current = name === 'stats' ? state.statsRunning : state.autostart; setting(name, !current) }
     for (const name of ['tun', 'lan']) mask.querySelector(`[data-network="${name}"]`).onclick = () => { const current = name === 'tun' ? state.network?.tun === true : state.network?.allowLan === true; networkSetting(name, !current) }
     mask.querySelector('[data-network-port-save]').onclick = () => networkSetting('port', Number(mask.querySelector('[data-network-port]').value))
