@@ -3,6 +3,13 @@
 const yaml = require('yaml')
 const targets = { isp: 'ISP', residential: '住宅', ai: '🤖 AI 链路' }
 const files = ['direct.yaml', ...Object.keys(targets).map(key => key + '.yaml')]
+const downloads = ['domainset-download.txt', 'domainset-game-download.txt', 'non_ip-download.txt']
+const ruleFiles = [...downloads, ...files]
+function manifest(remote) {
+  const hashes = ruleFiles.map(name => [name, remote[name]===null ? null :
+    require('node:crypto').createHash('sha256').update(remote[name]).digest('hex')])
+  return JSON.stringify({format:'mihomo-rules-v1', files:Object.fromEntries(hashes)})
+}
 const directRoots = ['steamos.cloud', 'steamdeck.com', 'steamserver.net', 'steampowered.com', 'steamcommunity.com',
   'steamusercontent.com', 'steamcontent.com', 'steamstatic.com', 'valvesoftware.com', 'counter-strike.net',
   'steam-chat.com', 'steam-api.com', 'steamgames.com', 'steamchina.com', 'steam.tv', 's.team']
@@ -141,4 +148,4 @@ function syncExit(c, name, enabled) {
   if (enabled && c.rules[index-1] !== route) c.rules.splice(index, 0, route)
 }
 
-module.exports = { files, mergeRoutes, syncExit }
+module.exports = { files, downloads, ruleFiles, manifest, mergeRoutes, syncExit }

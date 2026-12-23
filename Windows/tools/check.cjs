@@ -146,6 +146,17 @@ async function testPanel() {
   get('[data-import-kind]').onchange()
   assert.equal(get('[data-auto-wms]').hidden,true)
   assert.equal(get('[data-auto-normal]').hidden,false)
+  await get('[data-update-check]').onclick()
+  let pollsAfterClose=0
+  vm.fetch=async url=>{
+    if (url.endsWith('install')) {
+      get('div').remove=()=>{}
+      get('.mi-close').onclick()
+    } else pollsAfterClose++
+    return {ok:true,json:async()=>({updates:result})}
+  }
+  await get('[data-install-software]').onclick()
+  assert.equal(pollsAfterClose,0)
   vm.fetch=async()=>{throw Error('offline')}
   require('node:vm').runInNewContext(panelExtension,vm)
   get('mihomo-control-entry').onclick()
@@ -190,11 +201,23 @@ async function test() {
   assert.deepEqual(parseEgress({name:'ISP',raw:'http://user:pass@example.com:8080'}),{name:'ISP',type:'http',server:'example.com',port:8080,username:'user',password:'pass'})
   assert.deepEqual(parseEgress({name:'住宅',raw:`type: socks5\nserver: proxy.example.com\nport: 1080\nusername: u\npassword: p`}),{name:'住宅',type:'socks5',server:'proxy.example.com',port:1080,username:'u',password:'p'})
   assert.throws(()=>parseEgress({name:'ISP',raw:'direct://example.com:80'}))
+  for (const suffix of [':80','']) assert.equal(parseEgress({name:'ISP',raw:'http://u:p@example.com'+suffix}).port,80)
+  assert.throws(()=>parseEgress({name:'ISP',raw:'https://u:p@example.com:443'}),/HTTPS/)
+  assert.throws(()=>parseEgress({name:'ISP',raw:'type: http\ntls: true\nserver: example.com\nport: 443'}),/HTTPS/)
+  assert.throws(()=>parseEgress({name:'ISP',raw:'socks5://u:p@example.com'}))
   const fixture=yaml.parse(read('tools/template.yaml').toString(), { logLevel: 'silent' })
   fixture.proxies=[]
   const fake05={type:'anytls',name:'美国05-客户端',port:443,server:'192.0.2.8',password:'mock'}
   const fixtureNode={...fake05,name:'新加坡01-客户端',server:'mapping.example.org'}
   const sub=(nodes,hosts={})=>JSON.stringify({proxies:nodes,hosts,tun:{enable:true},'mixed-port':7890,rules:['MATCH,DIRECT']})
+  const legacy=structuredClone(fixture)
+  for (const g of legacy['proxy-groups']) g.proxies.push('DIRECT')
+  const imported=refreshPlan(yaml.stringify(legacy),sub([fake05]),false,{})
+  assert(!imported.config['proxy-groups'].some(g=>g.proxies.includes('DIRECT')))
+  const custom=structuredClone(fixture)
+  custom['proxy-groups'][5].proxies.push('DIRECT')
+  importNodes(sub([fake05]),custom)
+  assert(custom['proxy-groups'][5].proxies.includes('DIRECT'))
   assert.equal(importNodes(sub([{...fake05,name:'普通节点'}]),fixture).nodes,1)
   assert.ok(!fixture['proxy-groups'][0].hidden)
   assert.equal(fixture['proxy-groups'][4].hidden,true)

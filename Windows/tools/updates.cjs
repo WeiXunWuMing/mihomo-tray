@@ -28,10 +28,19 @@ function allowed(kind, name) {
     /^zashboard\/dist\/(?:assets\/)?[a-zA-Z0-9_-][\w.-]*\.(?:html|js|css|md|png|svg|ico|jpg|webp|webmanifest|ttf|woff2)$/.test(name)
 }
 
-function verify(bytes, key = publicKey) {
+function verifySigned(bytes, key = publicKey) {
   const { payload, signature } = JSON.parse(bytes)
   check(typeof payload === 'string' && crypto.verify(null, Buffer.from(payload), key, Buffer.from(signature, 'base64')), '版本签名验证失败')
-  const data = JSON.parse(payload)
+  return payload
+}
+function verifyRules(bytes, remote, key = publicKey) {
+  let payload
+  try { payload = verifySigned(bytes, key) }
+  catch { throw new Error('规则清单签名验证失败，未应用更新') }
+  check(payload===require('./routes.cjs').manifest(remote),'规则与签名清单不一致，未应用更新，请稍后重试')
+}
+function verify(bytes, key = publicKey) {
+  const data = JSON.parse(verifySigned(bytes, key))
   check(data.format === 1 && Number.isSafeInteger(data.release) && data.release >= 10 && typeof data.notes === 'string')
   for (const kind of Object.values(channels).flat()) {
     const item = data.items[kind]
@@ -230,4 +239,4 @@ if (require.main === module) {
     work.then(() => atomic(marker,'10')).catch(() => { process.exitCode = 1 })
   }
 }
-module.exports = { appFiles, allowed, hash, verify, changes, unpack, inspect, status, prepare, migrate, install }
+module.exports = { appFiles, allowed, hash, verify, verifyRules, changes, unpack, inspect, status, prepare, migrate, install }

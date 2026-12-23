@@ -16,14 +16,34 @@ const port = 19192
 // Feed the real rule checker local fixtures. No GitHub or system-proxy changes.
 const offline = `
   global.fetch=async()=>({ok:false})
-  require('node:https').get = (url, options, reply) => {
-    const fs = require('node:fs')
-    const name = require('node:path').basename(url.pathname)
+  const fs = require('node:fs')
+  const cp = require('node:child_process')
+  const spawn = cp.spawn
+  cp.spawn = (cmd,args,opts)=>args[0]==='-t' && fs.existsSync('private/early') ?
+    spawn(process.execPath,['-e','console.error("validator failed early"); process.exitCode=1'],opts) : spawn(cmd,args,opts)
+  const crypto = require('node:crypto')
+  const {publicKey,privateKey} = crypto.generateKeyPairSync('ed25519')
+  const routes=require('./tools/routes.cjs'), updates=require('./tools/updates.cjs')
+  const verify=updates.verifyRules
+  updates.verifyRules=(bytes,remote)=>verify(bytes,remote,publicKey)
+  const read=name=>{
     const file = (name.endsWith('.yaml') ? 'private/' : 'rules/') + name
-    const bytes = fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0)
-    const data = name.endsWith('.txt') && fs.existsSync('private/changed') ? Buffer.concat([bytes, Buffer.from('# changed')]) : bytes
-    const stream = require('node:stream').Readable.from([data])
-    stream.statusCode = options.headers.Authorization ? 403 : fs.existsSync(file) ? 200 : 404
+    if (!fs.existsSync(file)) return null
+    const bytes=fs.readFileSync(file)
+    return name.endsWith('.txt') && fs.existsSync('private/changed') ? Buffer.concat([bytes, Buffer.from('# changed')]) : bytes
+  }
+  require('node:https').get = (url, options, reply) => {
+    const name = require('node:path').basename(url.pathname)
+    let data=read(name)
+    if(name==='manifest.json') {
+      const payload=routes.manifest(Object.fromEntries(routes.ruleFiles.map(n=>[n,read(n)])))
+      const signature=crypto.sign(null,Buffer.from(payload),privateKey).toString('base64')
+      data=Buffer.from(JSON.stringify({payload,signature}))
+    }
+    if(fs.existsSync('private/tamper') && fs.readFileSync('private/tamper','utf8')===name)
+      data=Buffer.concat([data||Buffer.alloc(0),Buffer.from('# modified')])
+    const stream = require('node:stream').Readable.from(data ? [data] : [])
+    stream.statusCode = options.headers.Authorization ? 403 : data ? 200 : 404
     reply(stream)
     return stream
   }
@@ -33,7 +53,7 @@ const child = spawn(process.execPath, ['-e', offline, control], { cwd: root, env
 
 async function request(pathname, tokenValue, checkId) {
   const headers = tokenValue ? { 'X-Mihomo-Control-Token': tokenValue } : {}
-  const options = checkId ? {method:'POST', body:JSON.stringify({checkId})} : {}
+  const options = checkId ? {method:'POST', body:JSON.stringify(typeof checkId==='object'?checkId:{checkId})} : {}
   const response = await fetch(`http://127.0.0.1:${port}${pathname}`, { headers, ...options })
   return { status: response.status, body: await response.json() }
 }
@@ -61,6 +81,18 @@ async function request(pathname, tokenValue, checkId) {
     assert.equal('systemProxy' in state.body, false)
     assert.equal((await request('/api/config', token)).body.content, '')
     const file = path.join(privateDir, 'config.yaml')
+    const bootstrap=require('node:child_process').spawnSync(process.execPath,['tools/import.cjs','bootstrap'],
+      {cwd:root,input:'',windowsHide:true})
+    assert.equal(bootstrap.status,0,bootstrap.stderr.toString())
+    const initialConfig=yaml.parse(fs.readFileSync(file,'utf8'))
+    assert.equal(initialConfig['proxy-groups'].filter(g=>g.proxies.includes('DIRECT')).length,2)
+    importNodes(JSON.stringify({proxies:[{name:'test',type:'anytls',server:'192.0.2.8',password:'mock',port:443}]}),initialConfig)
+    assert(!initialConfig['proxy-groups'].some(g=>g.proxies.includes('DIRECT')))
+    const early=path.join(privateDir,'early')
+    fs.writeFileSync(early,'')
+    const failure=await request('/api/config',token,{content:'proxies: []\n#'+'x'.repeat(2*1024*1024)})
+    assert.match(failure.body.error,/validator failed early/)
+    fs.unlinkSync(early)
     fs.writeFileSync(file, JSON.stringify({proxies:[{name:'ISP',type:'socks5',server:'example.com',port:8080,username:'private-user',password:'private-pass'}]}))
     const saved = (await request('/api/state', token)).body.saved
     assert.equal(saved.subscription.nodes, 0)
@@ -94,9 +126,19 @@ async function request(pathname, tokenValue, checkId) {
     const apply=async id=>request('/api/rules/update',token,id)
     const initial=(await check()).body
     assert.deepEqual(initial.changed,['ippure.com → ISP'])
+    const tamper=path.join(privateDir,'tamper')
+    for (const target of ['manifest.json','non_ip-download.txt','direct.yaml','isp.yaml','ai.yaml']) {
+      fs.writeFileSync(tamper,target)
+      const invalid=await check()
+      assert.equal(invalid.status,400)
+      assert.match(invalid.body.error,/签名/)
+    }
+    fs.unlinkSync(tamper)
+    assert.equal((await apply(initial.checkId)).status,400)
+    const fresh=(await check()).body
     assert.equal(fs.readFileSync(file,'utf8'),before)
     fs.appendFileSync(file,'# user edit\n')
-    assert.equal((await apply(initial.checkId)).status,400)
+    assert.equal((await apply(fresh.checkId)).status,400)
     assert.ok(fs.readFileSync(file,'utf8').endsWith('# user edit\n'))
     fs.writeFileSync(ispFile,source.replace(',ISP',',DIRECT'))
     assert.equal((await check()).status,400)

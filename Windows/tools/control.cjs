@@ -13,6 +13,8 @@ const routes = require('./routes.cjs')
 const { readSecret } = require('./stats.cjs')
 
 const updates = require('./updates.cjs')
+// A manual overlay may replace versions.json while this process is still serving the old code.
+const loadedAppSha = updates.status().local.app.sha
 const root = path.dirname(__dirname)
 const privateDir = path.join(root, 'private')
 const configFile = path.join(privateDir, 'config.yaml')
@@ -29,7 +31,6 @@ const system32 = path.join(process.env.SystemRoot,'System32')
 const powershell = path.join(system32,'WindowsPowerShell/v1.0/powershell.exe')
 const port = Number(process.env.MIHOMO_HELPER_PORT || 19092)
 const maxBody = 4 * 1024 * 1024
-const ruleFiles = ['domainset-download.txt', 'domainset-game-download.txt', 'non_ip-download.txt']
 const ruleBase = 'https://raw.githubusercontent.com/WeiXunWuMing/mihomo-tray/main/Windows/rules/'
 let pendingRules = null
 let engine = null
@@ -106,15 +107,17 @@ function run(command, args, input = '', timeout = 30000) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd: root, windowsHide: true })
     const out = [], err = []
+    let inputError
     const timer = setTimeout(() => { child.kill(); reject(new Error('操作超时')) }, timeout)
     child.stdout.on('data', value => out.push(value))
     child.stderr.on('data', value => err.push(value))
     child.on('error', error => { clearTimeout(timer); reject(error) })
     child.on('close', code => {
       clearTimeout(timer)
+      if (inputError && (code===0 || !['EPIPE','EOF'].includes(inputError.code))) return reject(inputError)
       resolve({ code: code ?? 1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') })
     })
-    child.stdin.on('error', reject)
+    child.stdin.on('error', error => { inputError = error })
     child.stdin.end(input)
   })
 }
@@ -365,15 +368,15 @@ async function checkRules() {
   pendingRules = null
   if (!fs.existsSync(configFile)) throw new Error('请先导入订阅')
   const current = fs.readFileSync(configFile, 'utf8')
-  const files = [...ruleFiles, ...routes.files]
   const proxyEnv = await controllerAlive() ? { HTTPS_PROXY: 'http://127.0.0.1:' + readNetwork().port } : undefined
   const agent = new https.Agent({ proxyEnv, keepAlive: true, maxSockets: 3 })
   const remote = {}
   try {
-    await Promise.all(files.map(async name => { remote[name] = await fetchRule(name, agent) }))
+    await Promise.all(['manifest.json', ...routes.ruleFiles].map(async name => { remote[name] = await fetchRule(name, agent) }))
   } finally { agent.destroy() }
+  updates.verifyRules(remote['manifest.json'],remote)
   const changes = []
-  for (const name of ruleFiles) {
+  for (const name of routes.downloads) {
     const bytes = remote[name]
     if (!bytes.length) throw new Error('下载的规则文件为空，请稍后重试')
     const target = path.join(rulesDir, name)
@@ -458,6 +461,7 @@ function readProxy() {
 
 function writeProxy(current, target) {
   // During restore keep our address until the flag and exceptions have been verified.
+  let changed = false
   for (const [name,value] of Object.entries(target)) {
     if (current[name]===value) continue
     if (value==null) reg(['delete',internetKey,'/v',name,'/f'])
@@ -467,7 +471,9 @@ function writeProxy(current, target) {
     if (Object.keys(current).some(key=>key!==name && after[key]!==current[key]))
       throw new Error('Windows 代理设置已发生变化，请检查后重试')
     current=after
+    changed = true
   }
+  return changed
 }
 
 // A previous crash or an old tray may have left this same listener enabled.
@@ -507,13 +513,14 @@ function setSystemProxy(enabled, settings = loadSettings()) {
     settings.appliedProxy = own
     settings.systemProxyEnabled = false
     saveSettings(settings)
-    try { writeProxy(current, {ProxyServer:own,ProxyOverride:'<local>',ProxyEnable:1}) }
+    try {
+      if (writeProxy(current, {ProxyServer:own,ProxyOverride:'<local>',ProxyEnable:1})) settings.proxyNotifyPending = true
+    }
     catch (error) {
       setSystemProxy(false,settings)
       throw error
     }
     settings.systemProxyEnabled = true
-    settings.proxyNotifyPending = true
   } else {
     // Do not touch a replacement proxy. A manual switch-off still leaves our address behind.
     settings.systemProxyEnabled = false
@@ -521,13 +528,16 @@ function setSystemProxy(enabled, settings = loadSettings()) {
       const backup = settings.proxyBackup || {}
       const restore = current.ProxyEnable===1 && Number(backup.ProxyEnable)===1 &&
         backup.ProxyServer && !sameListener(backup.ProxyServer,own)
-      settings.proxyNotifyPending = true
-      saveSettings(settings)
-      writeProxy(current, {
+      const target = {
         ProxyEnable: restore ? 1 : 0,
         ProxyOverride: current.ProxyOverride==='<local>' ? backup.ProxyOverride ?? null : current.ProxyOverride,
         ProxyServer: backup.ProxyServer ?? null
-      })
+      }
+      if (Object.keys(target).some(name=>current[name]!==target[name])) {
+        settings.proxyNotifyPending = true
+        saveSettings(settings)
+        writeProxy(current, target)
+      }
     }
     delete settings.proxyBackup
     delete settings.appliedProxy
@@ -549,7 +559,8 @@ async function startEngine() {
   if (!readSecret()) throw new Error('未找到有效的控制器密钥，请检查配置文件')
   if (await controllerAlive()) {
     const settings = loadSettings()
-    setSystemProxy(true, settings)
+    // Reopening the dashboard must respect a manual switch-off or another proxy taking over.
+    if (!settings.systemProxyEnabled) setSystemProxy(true, settings)
     if (settings.statsEnabled) startStats()
     return false
   }
@@ -637,12 +648,21 @@ function replaceHelper(wasRunning) {
     const next = spawn(node, [__filename, wasRunning ? '--resume' : '--idle'], {
       cwd:root, detached:true, windowsHide:true, stdio:['ignore','ignore','ignore','ipc']
     })
-    const timer = setTimeout(() => next.kill(), 45000)
+    let cancelling = false
+    let timer = setTimeout(() => {
+      cancelling = true
+      if (next.connected) next.send('abort', () => {})
+      // Windows kill() would orphan the child core. Give it time to restore first.
+      timer = setTimeout(() => {
+        if (next.pid && next.exitCode===null && !next.signalCode)
+          spawnSync(path.join(system32,'taskkill.exe'),['/PID',String(next.pid),'/T','/F'],{windowsHide:true,timeout:10000})
+      }, 30000)
+    }, 45000)
     const fail = () => { clearTimeout(timer); reject(new Error('新版控制中心启动失败')) }
-    next.once('error', fail)
+    next.once('error', () => { if (!next.pid) fail() })
     next.once('exit', fail)
     next.once('message', value => {
-      if (value !== 'ready') return
+      if (value !== 'ready' || cancelling) return
       clearTimeout(timer)
       next.removeListener('exit', fail)
       next.disconnect()
@@ -683,6 +703,7 @@ async function state(checkProxy = false) {
     subscriptionUpdate: refreshStatus(),
     updates: { ...updates.status(), auto:!!settings.checkUpdates, note:updateNote, failed:updateFailed, busy:updating },
     helperPort: port,
+    loadedAppSha,
     engineRunning,
     windowsProxyEnabled: proxy ? proxy.ProxyEnable===1 : null,
     windowsProxyOwned: Boolean(settings.systemProxyEnabled && proxy?.ProxyEnable===1 && proxy.ProxyServer===settings.appliedProxy),
@@ -779,21 +800,33 @@ const server = http.createServer((request, response) => handle(request, response
 server.listen(port, '127.0.0.1', async () => {
   if (process.send) {
     updating = true
+    let cancelled = false
+    process.once('message', async message => {
+      if (message!=='abort') return
+      cancelled = true
+      updating = true
+      try { await pauseOwned() } finally { process.exit(1) }
+    })
     try {
       if (process.argv[2] === '--resume') await startEngine()
-      updateNote = '更新已完成'
-      updating = false
+      if (cancelled) return
+      // The parent closes IPC only after accepting readiness. A late ready may still roll back.
+      process.once('disconnect', () => {
+        if (cancelled) return
+        updateNote = '更新已完成'
+        updating = false
+      })
       process.send('ready')
     } catch {
-      await pauseOwned()
-      process.exit(1)
+      if (!cancelled) {
+        try { await pauseOwned() } finally { process.exit(1) }
+      }
     }
   } else if (saved.checkUpdates) {
     setTimeout(() => checkUpdates().catch(() => {}), 5000)
   }
 })
 const saved = loadSettings()
-if (saved.statsEnabled) controllerAlive().then(alive => { if (alive) startStats() }).catch(() => {})
 let proxySyncBusy = false
 async function syncSystemProxy() {
   if (proxySyncBusy || updating || editing) return
@@ -803,9 +836,12 @@ async function syncSystemProxy() {
     const alive = await controllerAlive()
     if (updating || editing || owner !== engine) return
     const settings = loadSettings()
+    if (!engine) {
+      if (!alive) stopStats()
+      else if (settings.statsEnabled && !stats) startStats()
+    }
     if (alive && !settings.systemProxyEnabled) setSystemProxy(true, settings)
     else if (!alive && !engine && (settings.systemProxyEnabled || settings.proxyBackup)) {
-      stopStats()
       setSystemProxy(false, settings)
     }
     else if (settings.proxyNotifyPending && Date.now()>=nextProxyNotification) refreshProxy(settings)

@@ -11,7 +11,8 @@ function fixture() {
   const spawn = cp.spawn
   let engine
   const timer=global.setTimeout
-  global.setTimeout=(fn,ms,...args)=>timer(fn,ms===300 ? 2 : ms,...args)
+  const timeout=process.env.TEST_ROLLBACK==='timeout'
+  global.setTimeout=(fn,ms,...args)=>timer(fn,ms===300 ? 2 : timeout && ms===45000 ? 1500 : ms,...args)
   cp.spawnSync = (cmd,args) => {
     assert(path.isAbsolute(cmd))
     cmd=path.basename(cmd)
@@ -63,6 +64,7 @@ function fixture() {
   }
   global.fetch = async (url,opts) => {
     assert.equal(opts.headers.Authorization,'Bearer fake')
+    if (fs.existsSync('private/external')) return {ok:true}
     return {ok:!!engine && !engine.killed && engine.exitCode===null && !fs.existsSync('private/unready')}
   }
   require('node:https').get=(url,opts,callback)=>{
@@ -74,7 +76,9 @@ function fixture() {
     return stream
   }
   if(process.send) {
-    if (process.env.TEST_ROLLBACK) process.exit(3)
+    if (process.env.TEST_ROLLBACK==='1') process.exit(3)
+    // Simulate lost readiness after the replacement has started a core and changed the proxy.
+    if (timeout) process.send=()=>true
     const t=setInterval(()=>{if(fs.existsSync('stop-test')) process.exit()},100)
     t.unref()
   }
@@ -112,6 +116,13 @@ async function main(){
     await delay(200)
     const started=await api('engine',{enabled:true})
     assert(started.state.engineOwned)
+    assert.equal(started.state.loadedAppSha,test.app.sha)
+    fs.writeFileSync('tools/versions.json',original)
+    const overlay=await api('state')
+    assert.notEqual(overlay.loadedAppSha,overlay.updates.local.app.sha)
+    fs.writeFileSync('tools/versions.json',JSON.stringify(test))
+    await api('engine',{enabled:true})
+    assert.equal(fs.readFileSync('private/notifications','utf8'),'1')
     const {updates}=await api('update/check')
     assert.deepEqual(updates.available.software,['app'])
     await api('update/install',{channel:'software',id:updates.id,confirm:true},202)
@@ -124,24 +135,33 @@ async function main(){
         assert.equal(next.updates.failed,true)
         assert.equal(next.updates.local.app.rev,test.app.rev)
       } else assert.equal(next.updates.local.app.rev,test.app.rev+1)
-      assert.equal(fs.readFileSync('starts','utf8').trim().split('\n').length,2)
+      assert.equal(next.loadedAppSha,next.updates.local.app.sha)
+      const starts=fs.readFileSync('starts','utf8').trim().split('\n')
+      assert.equal(starts.length,process.env.TEST_ROLLBACK==='timeout'?3:2)
+      if(starts.length===3) {
+        const pid=Number(starts[1].split(' ')[1])
+        assert.throws(()=>process.kill(pid,0),{code:'ESRCH'},'orphaned engine after timeout')
+      }
       assert.equal(fs.readFileSync('private/config.yaml','utf8'),config)
       const stopped=await api('engine',{enabled:false})
       assert.equal(stopped.state.engineRunning,false)
       assert.equal(stopped.state.windowsProxyEnabled,!same)
       assert.deepEqual(registry(),{...prior,ProxyEnable:same?0:1})
-      assert.equal(fs.readFileSync('private/notifications','utf8'),'1111')
+      const notifications=starts.length===3?'111111':'1111'
+      assert.equal(fs.readFileSync('private/notifications','utf8'),notifications)
       assert(!JSON.parse(fs.readFileSync('private/control-settings.json')).proxyBackup)
       // A different application taking over during the session must win.
       await api('engine',{enabled:true})
       const other={ProxyServer:'127.0.0.1:19999',ProxyEnable:1,ProxyOverride:'external.test'}
       fs.writeFileSync(regFile,JSON.stringify(other))
+      await api('engine',{enabled:true})
+      assert.deepEqual(registry(),other,'reopening the panel replaced another proxy')
       assert.equal((await api('engine',{enabled:false})).state.windowsProxyEnabled,true)
       assert.deepEqual(registry(),other)
-      assert.equal(fs.readFileSync('private/notifications','utf8'),'11111')
-      if (same) await proxyFailures(api,regFile,registry,{...prior,ProxyServer:'127.0.0.1:32101'})
-      else await checkLifecycle(api,registry,other)
-      console.log('PASS: isolated '+(process.env.TEST_ROLLBACK?'helper rollback':'helper handoff')+' with running engine stub')
+      assert.equal(fs.readFileSync('private/notifications','utf8'),notifications+'1')
+      if (process.env.TEST_ROLLBACK==='1') await proxyFailures(api,regFile,registry,{...prior,ProxyServer:'127.0.0.1:32101'})
+      if (!same) await checkLifecycle(api,registry,other)
+      console.log('PASS: isolated helper handoff with running engine stub, rollback='+(process.env.TEST_ROLLBACK||'no'))
       return
     }
     throw Error('helper handoff timed out')
@@ -171,6 +191,18 @@ async function checkLifecycle(api,registry,prior) {
   assert.equal(fs.readFileSync('private/samplers','utf8').trim().split('\n').length,2)
   await api('engine',{enabled:false})
   assert.deepEqual(registry(),prior)
+  fs.writeFileSync('private/external','')
+  const running=async expected=>{
+    for (let i=0;i<35;i++) {
+      await delay(80)
+      if ((await api('state')).statsRunning===expected) return
+    }
+    throw Error('external stats transition failed')
+  }
+  await running(true)
+  fs.unlinkSync('private/external')
+  await running(false)
+  assert.deepEqual(registry(),prior)
   console.log('PASS: startup timeout cleanup, retry, stats pause and resume')
 }
 async function proxyFailures(api,file,registry,prior) {
@@ -182,6 +214,8 @@ async function proxyFailures(api,file,registry,prior) {
   put(prior)
   await toggle(true)
   put({...registry(),ProxyEnable:0})
+  await toggle(true)
+  assert.equal(registry().ProxyEnable,0)
   await toggle(false)
   assert.deepEqual(registry(),off,'manual off must retain the old address and exceptions')
   put(prior)

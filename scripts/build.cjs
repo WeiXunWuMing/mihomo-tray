@@ -7,8 +7,32 @@ const { gzipSync } = require('node:zlib')
 const assert = require('node:assert/strict')
 const repo = path.resolve(__dirname,'..')
 const src = path.join(repo,'Windows')
-const { allowed, appFiles, hash, verify, unpack } = require(path.join(src,'tools/updates.cjs'))
+const { allowed, appFiles, hash, verify, verifyRules, unpack } = require(path.join(src,'tools/updates.cjs'))
+const routes = require(path.join(src,'tools/routes.cjs'))
 const [stage, output, prev, notesFile] = process.argv.slice(2)
+function sign(payload) {
+  const key=crypto.createPrivateKey({key:Buffer.from(fs.readFileSync(0,'utf8').trim(),'base64'),type:'pkcs8',format:'der'})
+  const signature=crypto.sign(null,Buffer.from(payload),key).toString('base64')
+  return JSON.stringify({payload,signature})
+}
+const ruleManifest=path.join(src,'rules/manifest.json')
+const rules={}
+for(const name of routes.ruleFiles) {
+  const source=path.join(src,'rules',name)
+  if (!fs.existsSync(source) && ['residential.yaml','ai.yaml'].includes(name)) rules[name]=null
+  else {
+    assert(fs.lstatSync(source).isFile(),name)
+    rules[name]=Buffer.from(fs.readFileSync(source,'utf8').replaceAll('\r\n','\n'))
+    assert(rules[name].length && rules[name].length<=4*1024*1024,name)
+  }
+}
+if (stage==='--sign-rules') {
+  const signed=sign(routes.manifest(rules))
+  verifyRules(signed,rules)
+  fs.writeFileSync(ruleManifest,signed+'\n')
+  return
+}
+verifyRules(fs.readFileSync(ruleManifest),rules)
 const last = prev === '-' ? null : verify(fs.readFileSync(prev))
 const release = (last?.release ?? 9)+1
 const file = name => path.join(stage,name)
@@ -22,16 +46,15 @@ const assets = fs.readdirSync(file(dist),{recursive:true,withFileTypes:true})
   .filter(n=>n!==ext).sort()
 const groups = {app:appFiles, launcher:['MihomoLauncher.exe'], mihomo:['mihomo.exe'], zashboard:assets}
 const patch = [...appFiles, 'tools/update.pub', 'tools/versions.json','tools/core-receipt.json', ext, index]
-for (const name of [...appFiles, 'tools/update.pub', 'MihomoLauncher.exe','rules/domainset-download.txt',
-  'rules/domainset-game-download.txt','rules/non_ip-download.txt']) {
+for(const name of routes.downloads) write('rules/'+name,rules[name])
+for (const name of [...appFiles, 'tools/update.pub', 'MihomoLauncher.exe']) {
   const source = path.join(src,name)
   assert(fs.lstatSync(source).isFile(),name)
   fs.copyFileSync(source,file(name))
 }
 // Initial imports and online updates use the same rules.
-const { mergeRoutes } = require(path.join(src,'tools/routes.cjs'))
-write('tools/template.yaml',mergeRoutes(read('tools/template.yaml').toString(), {
-  'direct.yaml':fs.readFileSync(path.join(src,'rules/direct.yaml'))
+write('tools/template.yaml',routes.mergeRoutes(read('tools/template.yaml').toString(), {
+  'direct.yaml':rules['direct.yaml']
 }).content)
 for (const name of ['rules/.revision','tools/使用说明.txt','tools/check.cjs','tools/port-check.cjs','tools/stats-check.cjs','tools/control-check.cjs']) {
   if (fs.existsSync(file(name))) fs.unlinkSync(file(name))
@@ -64,9 +87,7 @@ const notes = notesFile ? fs.readFileSync(notesFile,'utf8').trim() :
   '更新组件 · '+changed.map(k=>({app:'控制中心',launcher:'启动器',mihomo:'Mihomo',zashboard:'Zashboard'}[k])).join('、')
 assert(notes && notes.length<=2500 && !/(?:[a-z]:[\\/]|[?&]token=|https?:\/\/|@|password|secret\s*:|gh[pousr]_)/i.test(notes))
 const payload=JSON.stringify({format:1,release,notes,items})
-const key=crypto.createPrivateKey({key:Buffer.from(fs.readFileSync(0,'utf8').trim(),'base64'),type:'pkcs8',format:'der'})
-const signature=crypto.sign(null,Buffer.from(payload),key).toString('base64')
-const signed = JSON.stringify({payload,signature})
+const signed = sign(payload)
 assert.equal(verify(signed).release,release)
 fs.writeFileSync(path.join(output,'manifest.json'),signed,{flag:'wx'})
 write('tools/versions.json',JSON.stringify(items,null,2))

@@ -6,6 +6,14 @@
 
 只提交 `Windows/rules/` 下已审核的规则。保持仓库名、默认分支和该目录不变，旧版控制中心仍按固定地址读取。规则格式和删除方式见 [分流说明](routing.md)。规则更新独立于软件发布，不需要生成安装包。
 
+从 R19 起，修改分流或下载列表后，在发布机的仓库根目录执行以下命令。使用和正式版相同的发布工作区与密钥。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Workspace $env:MIHOMO_BUILD_ROOT -SignRulesOnly
+```
+
+将 [签名清单](../Windows/rules/manifest.json) 与规则文件一起提交、推送。清单覆盖三份下载列表及直连、ISP、住宅、AI 四份分流文件，缺少可选文件也会记入签名。构建正式版时会验证这份清单。请勿在 GitHub 网页单独改规则，缺少对应签名时 R19 会拒绝更新。
+
 ## 发布 Windows 正式版
 
 发布工作区与运行目录分开。工作区的 `Archive` 放置固定摘要的干净 R9 基包，`Releases` 保留上一版签名清单和历史发布。脚本依赖发布者本机已配置的 Git 凭据和当前用户保护的签名密钥。客户端只携带验证公钥。

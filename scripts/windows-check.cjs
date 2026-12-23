@@ -7,6 +7,10 @@ const http = require('node:http')
 const {spawn} = require('node:child_process')
 const {once} = require('node:events')
 const root = process.argv[2]
+const repair=fs.readFileSync(path.join(root,'RepairSecret.cmd'),'utf8')
+assert.match(repair,/^@echo off\r\nsetlocal\r\nchcp 65001 >nul\r\n/)
+assert(!repair.replaceAll('\r\n','').includes('\n'))
+assert.equal(repair.match(/^ *pause\r?$/gm).length,2)
 assert.equal(path.basename(root),'Windows')
 assert.match(path.basename(path.dirname(root)),/^Build-[a-f0-9]{32}$/)
 const script = fs.readFileSync(path.join(__dirname,'../integrations/clash-verge/extension.js'),'utf8')
@@ -21,6 +25,10 @@ for (const [name,exit] of [['node','ISP'],['node-客户端','ISP'],['node-客户
 }
 async function test(){
   const server=http.createServer((req,res)=>{
+    if (req.url==='/connections') {
+      assert.equal(req.headers.authorization,'Bearer fixture')
+      return res.end('{"connections":[]}')
+    }
     res.writeHead(Number(req.url.slice(1)),{'Content-Type':'application/json; charset=utf-8'})
     res.end(JSON.stringify({ok:true,error:'fixture failure'}))
   })
@@ -33,10 +41,37 @@ async function test(){
     $errors=$null
     $ast=[Management.Automation.Language.Parser]::ParseFile((Resolve-Path tools\manage.ps1),[ref]$null,[ref]$errors)
     if ($errors) {throw $errors[0]}
-    foreach ($function in $ast.FindAll({param($f) $f -is [Management.Automation.Language.FunctionDefinitionAst] -and $f.Name -in @('Test-HelperCommand','Read-ControlResponse','Get-ControllerSecret')},$false)) {
+    foreach ($function in $ast.FindAll({param($f) $f -is [Management.Automation.Language.FunctionDefinitionAst] -and $f.Name -in @('Test-HelperCommand','Read-ControlResponse','Get-ControllerSecret','Get-MixedPort','Test-IdleUpgrade','Ensure-ControllerSecret')},$false)) {
       . ([scriptblock]::Create($function.Extent.Text))
     }
     $key='a'*64
+    $state=@{engineOwned=$false;engineRunning=$false;statsRunning=$false;updates=@{local=@{app=@{sha='new'}}}}
+    if (!(Test-IdleUpgrade $state)) { throw 'old helper not detected' }
+    $state.loadedAppSha='new'
+    if (Test-IdleUpgrade $state) { throw 'unchanged helper' }
+    $state.loadedAppSha='old'
+    if (!(Test-IdleUpgrade $state)) {throw 'old version not detected'}
+    foreach ($flag in 'engineOwned','engineRunning','statsRunning','proxyRestorePending','proxyNotifyPending') {
+      $state[$flag]=$true
+      if (Test-IdleUpgrade $state) {throw $flag}
+      $state[$flag]=$false
+    }
+    $state.updates.busy=$true
+    if (Test-IdleUpgrade $state) { throw 'update already busy' }
+    foreach ($value in '7891','"7891"','7891    # custom') {
+      if ((Get-MixedPort ('mixed-port: '+$value+[Environment]::NewLine+'mode: rule')) -ne 7891) {throw 'mixed-port'}
+    }
+    foreach ($value in '19091','19092','0','7891#bad','invalid') {
+      $blocked=$false
+      try { Get-MixedPort ('mixed-port: '+$value) } catch { $blocked=$true }
+      if (!$blocked) { throw 'invalid mixed-port' }
+    }
+    $file=(Resolve-Path tools\template.yaml).Path
+    $exe='X:\fixture\mihomo.exe'
+    function Get-Process { [pscustomobject]@{Path=$exe} }
+    $blocked=$false
+    try { Ensure-ControllerSecret } catch { $blocked=$_.Exception.Message -match '未修改密钥' }
+    if (!$blocked) { throw 'live secret repair' }
     foreach ($q in @('',"'",'"')) {
       if ((Get-ControllerSecret ('secret: '+$q+$key+$q+' # comment')) -ne $key) {throw 'incorrect secret'}
     }
@@ -65,6 +100,12 @@ async function test(){
     } finally { [IO.File]::WriteAllText($index,$html) }
   `
   try {
+    const file=path.join(root,'stats-once.json')
+    const stats=spawn(process.execPath,['tools/stats.cjs','--once','--output',file],{cwd:root,windowsHide:true,
+      env:{...process.env,MIHOMO_SECRET:'fixture',MIHOMO_CONTROLLER:'http://127.0.0.1:'+server.address().port}})
+    assert.equal((await once(stats,'exit'))[0],0)
+    assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).samples,1)
+    fs.unlinkSync(file)
     const child=spawn(path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe'),
       ['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',Buffer.from(code,'utf16le').toString('base64')],
       {cwd:root,windowsHide:true,env:{...process.env,TEST_HTTP:String(server.address().port)},stdio:['ignore','ignore','inherit']})

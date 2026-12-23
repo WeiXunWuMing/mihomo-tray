@@ -267,7 +267,12 @@
     check.onclick = async () => {
       busy()
       note.textContent = '正在检查 GitHub 正式版本…'
-      try { state = await api('/api/update/check'); versions(panel) }
+      try {
+        const next = await api('/api/update/check')
+        if (mask!==panel) return
+        state = next
+        versions(panel)
+      }
       catch (e) { check.disabled = auto.disabled = false; note.textContent = '检查失败，请重试。'+e.message }
     }
     for (const channel of ['software','core']) button(channel).onclick = async () => {
@@ -278,10 +283,13 @@
       note.textContent = '正在下载并验证签名和文件…'
       try {
         await api('/api/update/install', { method:'POST', body:JSON.stringify({channel, id:u.id, confirm:true}) })
+        if (mask!==panel) return
         note.textContent = '校验已通过，正在备份并重新启动…'
         for (let i=0; i<100; i++) {
           await new Promise(done=>setTimeout(done,1000))
+          if (mask!==panel) return
           const next = await api('/api/state', { signal:AbortSignal.timeout(2500) }).catch(()=>null)
+          if (mask!==panel) return
           if (!next?.updates || next.updates.busy) continue
           state = next
           versions(panel)
@@ -516,7 +524,7 @@
          let latestReport = null
      const copyReport = async () => { if (!latestReport) throw new Error('请先刷新统计'); const text = JSON.stringify(latestReport, null, 2); if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text); else { const box = document.createElement('textarea'); box.value = text; document.body.appendChild(box); box.select(); document.execCommand('copy'); box.remove() } message('统计报告已复制，可直接发给维护者') }
      mask.querySelector('[data-report-copy]').onclick = () => copyReport().catch(error => message(error.message, true))
-     mask.querySelector('[data-report]').onclick = async () => { try { const report = await api('/api/report'); if (!report) throw new Error('还没有统计报告'); latestReport = report; const domains=Array.isArray(report.domains)?report.domains:[]; const unmatched=Array.isArray(report.unmatched)?report.unmatched:[]; const values=[domains.length,unmatched.length,report.samples||0]; mask.querySelectorAll('[data-stat-grid] b').forEach((node,i)=>node.textContent=values[i]); mask.querySelector('[data-report-copy]').disabled = false; const rows=domains.slice(0,30).map(item=>{ const route=(item.routes||[]).map(value=>value.route).slice(0,2).join(' → ') || '未识别'; return `<tr><td>${esc(item.host)}</td><td>${item.total||0} B</td><td>${item.connections||0}</td><td title="${esc(route)}">${esc(route)}</td></tr>` }).join(''); mask.querySelector('[data-report-table]').innerHTML=rows||'<tr><td colspan="4">没有发现未命中的域名</td></tr>'; message(`报告已读取，共${domains.length}个域名，未命中${unmatched.length}个，链路已记录`) } catch (error) { message(error.message, true) } }
+     mask.querySelector('[data-report]').onclick = async () => { try { const report = await api('/api/report'); if (!report) throw new Error('还没有统计报告'); latestReport = report; const domains=Array.isArray(report.domains)?report.domains:[]; const unmatched=Array.isArray(report.unmatched)?report.unmatched:[]; const values=[domains.length,unmatched.length,report.samples||0]; mask.querySelectorAll('[data-stat-grid] b').forEach((node,i)=>node.textContent=values[i]); mask.querySelector('[data-report-copy]').disabled = false; const rows=domains.slice(0,30).map(item=>{ const route=(item.routes||[]).map(value=>value.route).slice(0,2).join(' → ') || '未识别'; return `<tr><td>${esc(item.host)}</td><td>${item.total||0} B</td><td>${item.connections||0}</td><td title="${esc(route)}">${esc(route)}</td></tr>` }).join(''); mask.querySelector('[data-report-table]').innerHTML=rows||'<tr><td colspan="4">没有发现未命中的域名</td></tr>'; message(`报告已读取，共${domains.length}个域名，未命中${unmatched.length}个，链路已记录` + (report.evicted ? '。仅保留最近 10,000 个域名，已淘汰 '+report.evicted+' 条旧记录' : '')) } catch (error) { message(error.message, true) } }
     const opened = mask
     refresh().then(async () => {
       if (opened !== mask || !state?.updates?.auto || state.updates.id) return

@@ -87,6 +87,16 @@ function importNodes(text,c,wms=false,externalHosts={}) {
   const names=[preferred,...nodes.filter(p=>p!==preferred)].map(p=>p.name)
   const [vpn,pre,ai,download]=c['proxy-groups']
   const clientGroup=c['proxy-groups'].find(g=>g.name==='🔒 WMSXWD 客户端')
+  // Only migrate the exact old bootstrap layout. Leave individually edited selectors alone.
+  if (ai.proxies.length===2 && ai.proxies[0]===vpn.name && ai.proxies[1]==='DIRECT') {
+    const defaults=readYaml(fs.readFileSync(template,'utf8'))['proxy-groups']
+    const groups=c['proxy-groups']
+    const matches=defaults.filter((_,i)=>i===2 || i>=5)
+    if (matches.every(g=>groups.some(item=>item.name===g.name &&
+      JSON.stringify(item.proxies)===JSON.stringify([...g.proxies,'DIRECT'])))) {
+      for (const g of matches) groups.find(item=>item.name===g.name).proxies.pop()
+    }
+  }
   // Older kits hid every selector, including the only group in Zashboard's Nodes tab.
   if ([vpn,pre,ai,download,clientGroup].every(g=>g?.hidden===true)) {
     for (const group of [vpn,pre,ai]) delete group.hidden
@@ -117,7 +127,8 @@ function parseEgress(value) {
     if (/^(?:https?|socks5h?):\/\//i.test(raw)) {
       let u
       try { u = new URL(raw) } catch { throw new Error('代理地址格式无效') }
-      p = { type:u.protocol.replace(':','').toLowerCase(), server:u.hostname, port:Number(u.port), username:decodeCredential(u.username), password:decodeCredential(u.password) }
+      check(u.protocol!=='https:','暂不支持 HTTPS 代理，请使用服务商提供的 HTTP 或 SOCKS5 地址')
+      p = { type:u.protocol.slice(0,-1), server:u.hostname, port:Number(u.port || (u.protocol==='http:' ? 80 : 0)), username:decodeCredential(u.username), password:decodeCredential(u.password) }
     } else {
       try { p = JSON.parse(raw) } catch {
         try { p = readYaml(raw) } catch { throw new Error('无法识别代理配置，请粘贴 YAML、JSON 或代理 URI') }
@@ -128,6 +139,7 @@ function parseEgress(value) {
     }
   }
   const type = String(p.type || value.type || '').toLowerCase().replace('socks5h','socks5')
+  check(type!=='https' && !(type==='http' && p.tls && p.tls!=='false'),'暂不支持 HTTPS 代理，请使用服务商提供的 HTTP 或 SOCKS5 地址')
   const parsed = {
     name: value.name || p.name,
     type,
@@ -245,6 +257,7 @@ function refreshPlan(current,text,wms,mapping) {
     '节点分组已自定义，请手动导入')
   const before=nodesOf(config), hosts={...config.hosts}, priorId=nodeId(config)
   const hidden=groups.map(g=>g.hidden)
+  const lengths=groups.map(g=>g.proxies?.length)
   const info=importNodes(text,config,wms,mapping)
   check(!info.skipped,'有 '+info.skipped+' 个客户端节点缺少地址映射，已保留原配置，请稍后重试')
   if(wms && !info.client) {
@@ -263,7 +276,8 @@ function refreshPlan(current,text,wms,mapping) {
   }
   const removed=previous.size
   const changed=added || updated || removed
-  if(!changed && groups.every((g,i)=>g.hidden===hidden[i])) return {info,id:priorId,note:'节点无变化'}
+  const migrated=i=>(i===2 || i>=5) && lengths[i]!==groups[i].proxies?.length
+  if(!changed && groups.every((g,i)=>g.hidden===hidden[i] && !migrated(i))) return {info,id:priorId,note:'节点无变化'}
   if(changed) {
     // Keep unrelated hosts, ISP, routing rules, and comments outside managed lists.
     for(const p of before) if(wms && p.name.includes('客户端') && !net.isIP(p.server)) delete hosts[p.server]
@@ -272,7 +286,7 @@ function refreshPlan(current,text,wms,mapping) {
     doc.set('proxies',doc.createNode(config.proxies))
   }
   for(const [i,g] of groups.entries()) {
-    if(changed && ([0,1,3].includes(i) || g.name==='🔒 WMSXWD 客户端'))
+    if(migrated(i) || (changed && ([0,1,3].includes(i) || g.name==='🔒 WMSXWD 客户端')))
       doc.setIn(['proxy-groups',i,'proxies'],doc.createNode(g.proxies))
     if(g.hidden===hidden[i]) continue
     const key=['proxy-groups',i,'hidden']
@@ -296,7 +310,6 @@ async function main(){
     c.proxies=[]
     for(const group of c['proxy-groups']){
       if(!Array.isArray(group.proxies)||group.proxies.length===0) group.proxies=['DIRECT']
-      else if(!group.proxies.includes('DIRECT')) group.proxies.push('DIRECT')
     }
     save(c)
     console.log('已创建面板初始化配置。导入订阅后才会启用节点分流。')

@@ -53,6 +53,7 @@ class TrafficLedger {
     this.samples = 0
     this.previous = new Map()
     this.domains = new Map()
+    this.evicted = 0
   }
 
   sample(payload) {
@@ -61,6 +62,7 @@ class TrafficLedger {
     this.samples++
     this.updatedAt = new Date().toISOString()
     const active = new Map()
+    let changed = this.samples===1
     for (const connection of connections) {
       const metadata = connection?.metadata || {}
       const host = normalizeHost(metadata.host) || normalizeHost(metadata.sniffHost)
@@ -68,7 +70,8 @@ class TrafficLedger {
       const key = connectionKey(connection, host)
       const download = numberValue(connection.download ?? connection.downloadTotal)
       const upload = numberValue(connection.upload ?? connection.uploadTotal)
-      const previous = active.get(key) || this.previous.get(key)
+      const prior = active.get(key) || this.previous.get(key)
+      const previous = prior?.host===host ? prior : null
       const deltaDownload = previous ? Math.max(0, download - previous.download) : 0
       const deltaUpload = previous ? Math.max(0, upload - previous.upload) : 0
       const record = this.domains.get(host) || {
@@ -84,7 +87,8 @@ class TrafficLedger {
       const routeRecord = record.routes.get(route) || { route, connections: 0, download: 0, upload: 0 }
       const routes = previous?.routes || new Set()
       if (!routes.has(route)) { routeRecord.connections++; routes.add(route) }
-      active.set(key, {download, upload, routes})
+      if (!previous || deltaDownload || deltaUpload || previous.route!==route || previous.label!==label) changed=true
+      active.set(key, {host, download, upload, routes, route, label})
       routeRecord.download += deltaDownload
       routeRecord.upload += deltaUpload
       record.routes.set(route, routeRecord)
@@ -92,9 +96,17 @@ class TrafficLedger {
         record.connections++
         if (isUnmatched(connection)) record.unmatchedConnections++
       }
+      this.domains.delete(host)
       this.domains.set(host, record)
     }
+    // Keep at least one whole active snapshot, then evict the least recently seen domains.
+    while (this.domains.size>maxConnections) {
+      this.domains.delete(this.domains.keys().next().value)
+      this.evicted++
+    }
+    if (active.size!==this.previous.size) changed=true
     this.previous = active
+    return changed
   }
 
   report() {
@@ -115,6 +127,7 @@ class TrafficLedger {
       startedAt: this.startedAt,
       updatedAt: this.updatedAt,
       samples: this.samples,
+      evicted: this.evicted,
       domains,
       unmatched: domains.filter(domain => domain.unmatchedConnections > 0)
     }
@@ -188,23 +201,27 @@ async function main() {
   const ledger = new TrafficLedger()
   const end = args.once ? Date.now() : (args.duration === 0 ? Infinity : Date.now() + args.duration * 1000)
   let failures = 0
+  let pending = false
   console.log(`只读统计已启动：${base}/connections`)
-  while (Date.now() <= end) {
+  do {
     try {
-      ledger.sample(await readConnections(base, secret))
+      pending = ledger.sample(await readConnections(base, secret)) || pending
       failures = 0
-      const report = ledger.report()
-      saveReport(output, report)
-      process.stdout.write(`\r采样 ${ledger.samples} 次，域名 ${ledger.domains.size} 个，未命中 ${report.unmatched.length} 个`)
+      if (pending) {
+        const report = ledger.report()
+        saveReport(output, report)
+        pending = false
+        process.stdout.write(`\r采样 ${ledger.samples} 次，域名 ${ledger.domains.size} 个，未命中 ${report.unmatched.length} 个`)
+      }
     } catch (error) {
       failures++
-      if (failures >= 3 && ledger.samples === 0) throw error
+      if (args.once || (failures >= 3 && ledger.samples === 0)) throw error
       console.error(`\n本次采样失败：${error.message}`)
     }
     if (args.once || Date.now() >= end) break
     await wait(args.interval * 1000)
-  }
-  saveReport(output, ledger.report())
+  } while (Date.now() <= end)
+  if (pending || (!args.once && args.duration>0 && ledger.samples)) saveReport(output, ledger.report())
   console.log(`\n报告已写入：${output}`)
 }
 

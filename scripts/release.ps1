@@ -1,7 +1,8 @@
 param(
     [string]$Workspace = (Join-Path $env:LOCALAPPDATA 'MihomoStandalonePublisher\Builds'),
     [string]$Notes,
-    [switch]$Publish
+    [switch]$Publish,
+    [switch]$SignRulesOnly
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -19,6 +20,11 @@ $tag = "R$version"
 $build = Join-Path $Workspace ('Build-' + [guid]::NewGuid().ToString('N'))
 $stage = Join-Path $build 'Windows'
 $out = Join-Path $build $tag
+function Remove-Build {
+    if ((Resolve-Path -LiteralPath $build).Path -eq $build -and (Split-Path $build -Leaf) -match '^Build-[a-f0-9]{32}$' -and (Split-Path $build -Parent) -eq $Workspace) {
+        Remove-Item -LiteralPath $build -Recurse -Force
+    }
+}
 $null = New-Item -ItemType Directory -Path $out
 Add-Type -AssemblyName System.Security
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -29,9 +35,14 @@ $env:NODE_PATH = Join-Path $stage 'tools\node_modules'
 $sealed = [IO.File]::ReadAllBytes((Join-Path $env:LOCALAPPDATA 'MihomoStandalonePublisher\publisher.dpapi'))
 $signing = [Security.Cryptography.ProtectedData]::Unprotect($sealed,$null,'CurrentUser')
 try {
-    [Convert]::ToBase64String($signing) | & $node "$PSScriptRoot\build.cjs" $stage $out $previous $Notes
+    if ($SignRulesOnly) {
+        [Convert]::ToBase64String($signing) | & $node "$PSScriptRoot\build.cjs" --sign-rules
+    } else {
+        [Convert]::ToBase64String($signing) | & $node "$PSScriptRoot\build.cjs" $stage $out $previous $Notes
+    }
     if ($LASTEXITCODE) { throw 'Build failed' }
 } finally { [Array]::Clear($signing,0,$signing.Length) }
+if ($SignRulesOnly) { Remove-Build; return }
 function Write-Distribution([string]$Name,[string[]]$Names) {
     $zip = [IO.Compression.ZipFile]::Open((Join-Path $out $Name),[IO.Compression.ZipArchiveMode]::Create,[Text.Encoding]::UTF8)
     try {
@@ -57,7 +68,7 @@ if ($LASTEXITCODE) { throw 'Windows integration test failed' }
 if (Test-Path -LiteralPath "$out\app.gz") {
     Push-Location -LiteralPath $stage
     try {
-        foreach ($rollback in '1','') {
+        foreach ($rollback in '1','timeout','') {
             $env:TEST_ROLLBACK=$rollback
             & $node "$PSScriptRoot\handoff-check.cjs" $out
             if ($LASTEXITCODE) {throw 'Control restart test failed'}
@@ -71,6 +82,4 @@ if ($Publish) {
     if ($LASTEXITCODE) { throw 'Publish failed' }
 }
 Write-Output "Verified $releases\$tag"
-if ((Resolve-Path -LiteralPath $build).Path -eq $build -and (Split-Path $build -Leaf) -match '^Build-[a-f0-9]{32}$' -and (Split-Path $build -Parent) -eq $Workspace) {
-    Remove-Item -LiteralPath $build -Recurse -Force
-}
+Remove-Build
