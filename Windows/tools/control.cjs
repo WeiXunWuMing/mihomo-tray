@@ -423,19 +423,43 @@ async function createShortcut() {
 }
 
 function reg(args) {
-  const result = spawnSync('reg.exe', args, { windowsHide: true, encoding: 'utf8' })
+  const result = spawnSync('reg.exe', args, { windowsHide: true, encoding: 'utf8', timeout:5000 })
   if (result.status !== 0) throw new Error((result.stderr || '注册表操作失败').trim())
   return result.stdout || ''
 }
 
 const internetKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
-function readReg(name) {
-  const result = spawnSync('reg.exe', ['query', internetKey, '/v', name], { windowsHide: true, encoding: 'utf8' })
-  if (result.status !== 0) return null
-  const line = result.stdout.split(/\r?\n/).find(value => value.includes(` ${name} `))
-  if (!line) return null
-  const match = line.trim().match(new RegExp(`^${name}\\s+REG_\\w+\\s+(.*)$`, 'i'))
-  return match?.[1]?.trim() || null
+function readProxy() {
+  // A successful key query distinguishes absent values from failed /v queries.
+  const rows = reg(['query',internetKey]).trim().split(/\r?\n/)
+  if (rows.shift().toLowerCase() !== internetKey.replace('HKCU','HKEY_CURRENT_USER').toLowerCase())
+    throw new Error('无法确认 Windows 代理设置')
+  const current = {ProxyEnable:null,ProxyServer:null,ProxyOverride:null}
+  for (const name of Object.keys(current)) {
+    const line = rows.find(row=>row.trimStart().split(/\s+/,1)[0].toLowerCase()===name.toLowerCase())
+    if (!line) continue
+    const match = line.trim().match(/^\S+\s+(REG_DWORD|REG_SZ)(?:\s+(.*))?$/i)
+    const value = match?.[2] ?? ''
+    if (!match || value.includes('\uFFFD') || (name==='ProxyEnable'
+      ? match[1]!=='REG_DWORD' || !/^(?:0x0*)?[01]$/i.test(value)
+      : match[1]!=='REG_SZ')) throw new Error('无法读取 Windows 代理设置，请检查后重试')
+    current[name] = name==='ProxyEnable' ? Number(value) : value
+  }
+  return current
+}
+
+function writeProxy(current, target) {
+  // During restore keep our address until the flag and exceptions have been verified.
+  for (const [name,value] of Object.entries(target)) {
+    if (current[name]===value) continue
+    if (value==null) reg(['delete',internetKey,'/v',name,'/f'])
+    else reg(['add',internetKey,'/v',name,'/t',name==='ProxyEnable'?'REG_DWORD':'REG_SZ','/d',String(value),'/f'])
+    const after=readProxy()
+    if (after[name]!==value) throw new Error('Windows 未保存代理设置，请检查后重试')
+    if (Object.keys(current).some(key=>key!==name && after[key]!==current[key]))
+      throw new Error('Windows 代理设置已发生变化，请检查后重试')
+    current=after
+  }
 }
 
 // A previous crash or an old tray may have left this same listener enabled.
@@ -453,41 +477,55 @@ function notifyProxyChange() {
     }`
   const result = spawnSync('powershell.exe', ['-NoProfile','-NonInteractive','-Command',command],
     { windowsHide:true, timeout:5000 })
-  if (result.status !== 0) throw new Error('代理设置已写入，Windows 刷新失败，请检查系统代理')
+  return result.status === 0
+}
+
+let nextProxyNotification = 0
+function refreshProxy(settings) {
+  nextProxyNotification = Date.now()+30000
+  if (!notifyProxyChange()) return
+  delete settings.proxyNotifyPending
+  saveSettings(settings)
 }
 
 function setSystemProxy(enabled, settings = loadSettings()) {
-  if (!enabled && !settings.systemProxyEnabled) return
-  const own = (!enabled && settings.appliedProxy) || `127.0.0.1:${readNetwork().port}`
-  const current = readReg('ProxyServer')
-  const apply = enabled || (sameListener(current, own) && Number(readReg('ProxyEnable')) === 1)
+  if (!enabled && !settings.proxyBackup && !settings.systemProxyEnabled) return
+  if (enabled && settings.proxyBackup && !settings.systemProxyEnabled) setSystemProxy(false,settings)
+  const own = (!enabled && settings.appliedProxy) || '127.0.0.1:'+readNetwork().port
+  const current = readProxy()
   if (enabled) {
-    if (!settings.proxyBackup) settings.proxyBackup = {
-      ProxyEnable: readReg('ProxyEnable'), ProxyServer: current, ProxyOverride: readReg('ProxyOverride')
-    }
+    // Persist the original settings before writing, but only claim a verified takeover.
+    settings.proxyBackup ||= current
     settings.appliedProxy = own
-    settings.systemProxyEnabled = true
-    saveSettings(settings)
-    reg(['add', internetKey, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', own, '/f'])
-    reg(['add', internetKey, '/v', 'ProxyOverride', '/t', 'REG_SZ', '/d', '<local>', '/f'])
-    reg(['add', internetKey, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f'])
-  } else {
-    // Leave a proxy selected by another application alone.
-    if (apply) {
-      const backup = settings.proxyBackup
-      const restore = Number(backup?.ProxyEnable) === 1 && backup?.ProxyServer && !sameListener(backup.ProxyServer,own)
-      reg(['add', internetKey, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', restore ? '1' : '0', '/f'])
-      for (const name of ['ProxyServer','ProxyOverride']) {
-        if (backup?.[name]) reg(['add', internetKey, '/v', name, '/t', 'REG_SZ', '/d', backup[name], '/f'])
-        else if (readReg(name) !== null) reg(['delete', internetKey, '/v', name, '/f'])
-      }
-    }
     settings.systemProxyEnabled = false
+    saveSettings(settings)
+    try { writeProxy(current, {ProxyServer:own,ProxyOverride:'<local>',ProxyEnable:1}) }
+    catch (error) {
+      setSystemProxy(false,settings)
+      throw error
+    }
+    settings.systemProxyEnabled = true
+    settings.proxyNotifyPending = true
+  } else {
+    // Do not touch a replacement proxy. A manual switch-off still leaves our address behind.
+    settings.systemProxyEnabled = false
+    if (current.ProxyServer===own) {
+      const backup = settings.proxyBackup || {}
+      const restore = current.ProxyEnable===1 && Number(backup.ProxyEnable)===1 &&
+        backup.ProxyServer && !sameListener(backup.ProxyServer,own)
+      settings.proxyNotifyPending = true
+      saveSettings(settings)
+      writeProxy(current, {
+        ProxyEnable: restore ? 1 : 0,
+        ProxyOverride: current.ProxyOverride==='<local>' ? backup.ProxyOverride ?? null : current.ProxyOverride,
+        ProxyServer: backup.ProxyServer ?? null
+      })
+    }
     delete settings.proxyBackup
     delete settings.appliedProxy
-    saveSettings(settings)
   }
-  if (apply) notifyProxyChange()
+  saveSettings(settings)
+  if (settings.proxyNotifyPending) refreshProxy(settings)
 }
 
 function setAutostart(enabled, settings) {
@@ -517,7 +555,12 @@ async function startEngine() {
   for (let i = 0; i < 100 && engine === child; i++) {
     if (await controllerAlive() && engine === child) {
       const settings = loadSettings()
-      setSystemProxy(true, settings)
+      try { setSystemProxy(true, settings) }
+      catch (error) {
+        // Stop only the child started here. Keep the journal if rollback also fails.
+        await stopEngine()
+        throw error
+      }
       if (settings.statsEnabled) startStats()
       return true
     }
@@ -604,14 +647,23 @@ async function applyUpdate(files, wasRunning) {
   }
 }
 
-async function state() {
+async function state(checkProxy = false) {
+  const engineRunning = Boolean(engine && !engine.killed) || await controllerAlive()
   const settings = loadSettings()
+  let proxy
+  if (engineRunning || checkProxy || settings.proxyBackup || settings.proxyNotifyPending) {
+    try { proxy = readProxy() } catch {}
+  }
   return {
     configured: fs.existsSync(configFile),
     routeUpdates: true,
     subscriptionUpdate: refreshStatus(),
     updates: { ...updates.status(), auto:!!settings.checkUpdates, note:updateNote, busy:updating },
-    engineRunning: Boolean(engine && !engine.killed) || await controllerAlive(),
+    engineRunning,
+    windowsProxyEnabled: proxy ? proxy.ProxyEnable===1 : null,
+    windowsProxyOwned: Boolean(settings.systemProxyEnabled && proxy?.ProxyEnable===1 && proxy.ProxyServer===settings.appliedProxy),
+    proxyRestorePending: !engineRunning && Boolean(settings.proxyBackup),
+    proxyNotifyPending: Boolean(settings.proxyNotifyPending),
     engineOwned: Boolean(engine && !engine.killed),
     statsRunning: Boolean(stats && !stats.killed),
     autostart: Boolean(settings.autostart),
@@ -673,19 +725,22 @@ async function handle(request, response) {
     if (request.method === 'POST' && url.pathname === '/api/rules/update') { sendJson(response, 200, { ok: true, result: await updateRules(body.checkId) }); return }
     if (request.method === 'POST' && url.pathname === '/api/engine') {
       const ok = body.enabled ? await startEngine() : await stopEngine()
-      const current = await state()
-      if (!body.enabled) {
-        if (current.engineRunning) throw new Error('代理服务仍在运行，请检查内核状态')
-        const flag = readReg('ProxyEnable')
-        if (flag !== null && [0,1].includes(Number(flag))) current.windowsProxyEnabled = Number(flag) === 1
-      }
+      const current = await state(true)
+      if (!body.enabled && current.engineRunning) throw new Error('代理服务仍在运行，请检查内核状态')
       return sendJson(response, 200, { ok, state: current })
     }
+    if (request.method === 'POST' && url.pathname === '/api/proxy/retry') {
+      const settings = loadSettings()
+      if (!engine && settings.proxyBackup && !(await controllerAlive())) setSystemProxy(false)
+      else if (settings.proxyNotifyPending) refreshProxy(settings)
+      return sendJson(response, 200, { state: await state(true) })
+    }
     if (request.method === 'POST' && url.pathname === '/api/setting') {
+      if (body.name === 'stats' && body.value && !(await controllerAlive())) throw new Error('请先启动代理服务')
       const settings = loadSettings()
       if (body.name === 'autostart') setAutostart(Boolean(body.value), settings)
       else if (body.name === 'checkUpdates') settings.checkUpdates = body.value === true
-      else if (body.name === 'stats') { if (body.value) { if (!(await controllerAlive())) throw new Error('请先启动代理服务'); startStats() } else stopStats(); settings.statsEnabled = Boolean(body.value) }
+      else if (body.name === 'stats') { if (body.value) startStats(); else stopStats(); settings.statsEnabled = Boolean(body.value) }
       else throw new Error('设置项无效')
       saveSettings(settings); sendJson(response, 200, { ok: true, state: await state() }); return
     }
@@ -724,7 +779,8 @@ async function syncSystemProxy() {
     if (updating || editing || owner !== engine) return
     const settings = loadSettings()
     if (alive && !settings.systemProxyEnabled) setSystemProxy(true, settings)
-    if (!alive && !engine && settings.systemProxyEnabled) setSystemProxy(false, settings)
+    else if (!alive && !engine && (settings.systemProxyEnabled || settings.proxyBackup)) setSystemProxy(false, settings)
+    else if (settings.proxyNotifyPending && Date.now()>=nextProxyNotification) refreshProxy(settings)
   } catch {} finally { proxySyncBusy = false }
 }
 // Only the helper that owns the running core schedules downloads. Skip missed intervals on wake.

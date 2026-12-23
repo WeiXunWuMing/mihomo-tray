@@ -25,15 +25,18 @@ async function testPanel() {
   const saved = { subscription:{ kind:'wms', nodes:36 }, egress:{ ISP:profile } }
   const subscriptionUpdate = { enabled:false }
   let windowsProxyEnabled = false
+  const proxyState = {}
+  const polls = []
   const fetch = async url => {
     const endpoint = new URL(url).pathname
     calls.push(endpoint)
     if (endpoint === '/api/engine') return {ok:true,json:async()=>({state:{engineRunning:false,windowsProxyEnabled,saved}})}
-    return { ok:true, json:async () => endpoint === '/api/state' ? { saved, subscriptionUpdate, routeUpdates:true, engineRunning:true } :
+    if (endpoint === '/api/proxy/retry') return {ok:true,json:async()=>({state:{saved,engineRunning:false,windowsProxyEnabled:false}})}
+    return { ok:true, json:async () => endpoint === '/api/state' ? { saved, subscriptionUpdate, routeUpdates:true, engineRunning:true,...proxyState } :
       calls.length === 2 ? { changed:[] } : { changed:['ippure.com → ISP'], checkId:'mock' } }
   }
   require('node:vm').runInNewContext(panelExtension, {
-    URL, fetch, location:{href:'http://127.0.0.1:19091/?mihomoToken=mock'}, window:{addEventListener(){}},
+    URL, fetch, setTimeout:cb=>polls.push(cb), location:{href:'http://127.0.0.1:19091/?mihomoToken=mock'}, window:{addEventListener(){}},
     document:{createElement:get, getElementById(){}, head:parent, body:parent}
   })
   get('mihomo-control-entry').onclick()
@@ -81,6 +84,33 @@ async function testPanel() {
   await new Promise(resolve=>setImmediate(resolve))
   await toggle.onclick()
   assert.match(get('.mi-status').textContent,/Windows 手动代理仍开启/)
+  for (const [flags,expected] of [
+    [{windowsProxyEnabled:false},/手动代理已关闭/],
+    [{windowsProxyEnabled:true,windowsProxyOwned:false},/使用其他代理/],
+    [{windowsProxyOwned:true,network:{port:32100}},/127\.0\.0\.1:32100/],
+    [{proxyNotifyPending:true},/刷新失败/],
+    [{engineRunning:false,proxyRestorePending:true},/尚未恢复/]
+  ]) {
+    Object.assign(proxyState,flags)
+    get('mihomo-control-entry').onclick()
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.match(get('.mi-engine-note').textContent,expected)
+    if (flags.proxyNotifyPending || flags.proxyRestorePending) {
+      const retry=get('[data-proxy-retry]')
+      assert(!retry.hidden)
+      assert.equal(polls.length,1)
+      if (flags.proxyNotifyPending) {
+        proxyState.proxyNotifyPending=false
+        await polls.shift()()
+        assert.match(get('.mi-engine-note').textContent,/127\.0\.0\.1:32100/)
+      } else {
+        await retry.onclick()
+        await polls.shift()()
+      }
+      assert(retry.hidden)
+      assert.equal(polls.length,0)
+    }
+  }
   const before = { app:{version:'R10'},launcher:{version:'R10'},mihomo:{version:'1'},zashboard:{version:'2'} }
   const update = { local:before, remote:{app:{version:'R11'}}, available:{software:['app'],core:[]}, id:'test',notes:'UI' }
   const vm = { URL, location:{href:'http://127.0.0.1:19091/?mihomoToken=mock'}, window:{addEventListener(){},confirm:()=>false},
@@ -129,7 +159,7 @@ async function test() {
   const d=ruleIndex('RULE-SET,download,'), de=ruleIndex('RULE-SET,download-extra,'), gd=ruleIndex('RULE-SET,game-download,'), aiRule=ruleIndex('DOMAIN-SUFFIX,openai.com,')
   assert.ok(d>=0 && de>d && gd>de && aiRule>gd)
   for(const i of [d,de,gd]) { assert.equal(c.rules[i].split(',').at(-1),download); assert.equal(c.rules[i+1].split(',').at(-1),'REJECT') }
-  const {importNodes,setExit,parseEgress,repairSecret}=require('./import.cjs')
+  const {importNodes,setExit,parseEgress,repairSecret,refreshPlan}=require('./import.cjs')
   const repaired=structuredClone(c); delete repaired.secret
   assert.equal(repairSecret(repaired),true)
   assert.match(repaired.secret,/^[a-f0-9]{64}$/)
@@ -148,6 +178,19 @@ async function test() {
   assert.deepEqual(fixture['proxy-groups'][4].proxies,[vpn])
   const ordinary=JSON.stringify(fixture)
   for(const g of fixture['proxy-groups'].slice(0,5)) g.hidden=true
+  // A scheduled refresh must persist the same legacy visibility migration as manual import.
+  for(const [name,wms] of [['普通节点',false],[fake05.name,true]]) {
+    const incoming=sub([{...fake05,name}])
+    const plan=refreshPlan(yaml.stringify(fixture),incoming,wms,{})
+    assert.ok(plan.content,'legacy selectors still need migration with unchanged nodes')
+    const migrated=yaml.parse(plan.content)
+    assert.deepEqual(migrated['proxy-groups'].slice(0,5).map(g=>!!g.hidden),[false,false,false,true,!wms])
+    assert.equal(refreshPlan(plan.content,incoming,wms,{}).content,undefined)
+    migrated['proxy-groups'][1].hidden=true
+    const edited=yaml.stringify(migrated)
+    const changed=refreshPlan(edited,sub([{...fake05,name,server:'192.0.2.33'}]),wms,{})
+    assert.equal(yaml.parse(changed.content)['proxy-groups'][1].hidden,true,'preserve individual hidden groups')
+  }
   const noUs=structuredClone(c); noUs.proxies=[]
   const onlyClient={...fake05,name:'日本01-客户端'}
   assert.equal(importNodes(sub([onlyClient]),noUs,true).preferred,onlyClient.name)

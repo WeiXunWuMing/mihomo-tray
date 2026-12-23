@@ -11,6 +11,11 @@ function fixture() {
   const spawn = cp.spawn
   let engine
   cp.spawnSync = (cmd,args) => {
+    const fault='private/fail'
+    const op=cmd==='powershell.exe'?'notify':args[0]==='query'?'query':args[0]+':'+args[3]
+    const error=fs.existsSync(fault) && fs.readFileSync(fault,'utf8')
+    if (error===op) return {status:1,stderr:'simulated failure'}
+    if (error==='ignore:'+op) return {status:0}
     if (cmd === 'powershell.exe') {
       assert.match(args.at(-1),/InternetSetOption/)
       fs.appendFileSync('private/notifications','1')
@@ -20,18 +25,18 @@ function fixture() {
       const file='private/registry.json'
       const values=JSON.parse(fs.readFileSync(file,'utf8'))
       const name=args[3]
-      assert(['ProxyEnable','ProxyServer','ProxyOverride'].includes(name))
       if (args[0]==='query') {
-        const v=values[name]
-        if (v===undefined) return {status:1}
-        return {status:0,stdout:'    '+name+'    '+(name==='ProxyEnable'?'REG_DWORD    0x'+v:'REG_SZ    '+v)+'\r\n'}
+        const rows=Object.entries(values).map(([key,v])=>'    '+key+'    '+(key==='ProxyEnable'?'REG_DWORD    0x'+v:'REG_SZ    '+v))
+        return {status:0,stdout:[args[1].replace('HKCU','HKEY_CURRENT_USER'),...rows,''].join('\r\n')}
       }
+      assert(['ProxyEnable','ProxyServer','ProxyOverride'].includes(name))
       if (args[0]==='delete') delete values[name]
       else {
         assert.equal(args[0],'add')
         const value=args[args.indexOf('/d')+1]
         values[name]=name==='ProxyEnable'?Number(value):value
       }
+      if (error==='takeover:'+op) Object.assign(values,{ProxyEnable:1,ProxyServer:'127.0.0.1:19998',ProxyOverride:'other.test'})
       fs.writeFileSync(file,JSON.stringify(values))
       return {status:0}
     }
@@ -82,11 +87,11 @@ async function main(){
   fs.writeFileSync(regFile,JSON.stringify(prior))
   const env={...process.env,MIHOMO_HELPER_PORT:'19194',NODE_OPTIONS:'--require "'+__filename.replaceAll('\\','/')+'"',TEST_RELEASE:release}
   const child=cp.spawn(process.execPath,['tools/control.cjs'],{windowsHide:true,env,stdio:['ignore','ignore','inherit']})
-  const api=async (name,body)=>{
+  const api=async (name,body,status=200)=>{
     const token=fs.readFileSync('private/control.token','utf8').trim()
     const r=await fetch('http://127.0.0.1:19194/api/'+name,{method:body?'POST':'GET',
       headers:{'X-Mihomo-Control-Token':token},body:JSON.stringify(body),signal:AbortSignal.timeout(3000)})
-    assert(r.ok,'test HTTP '+r.status)
+    assert.equal(r.status,status,'test HTTP '+r.status)
     return r.json()
   }
   try {
@@ -96,7 +101,7 @@ async function main(){
     assert(started.state.engineOwned)
     const {updates}=await api('update/check')
     assert.deepEqual(updates.available.software,['app'])
-    await api('update/install',{channel:'software',id:updates.id,confirm:true})
+    await api('update/install',{channel:'software',id:updates.id,confirm:true},202)
     for(let i=0;i<100;i++) {
       await delay(150)
       const next=await api('state').catch(()=>null)
@@ -120,6 +125,7 @@ async function main(){
       assert.equal((await api('engine',{enabled:false})).state.windowsProxyEnabled,true)
       assert.deepEqual(registry(),other)
       assert.equal(fs.readFileSync('private/notifications','utf8'),'11111')
+      if (same) await proxyFailures(api,regFile,registry,{...prior,ProxyServer:'127.0.0.1:32101'})
       console.log('PASS: isolated '+(process.env.TEST_ROLLBACK?'helper rollback':'helper handoff')+' with running engine stub')
       return
     }
@@ -133,6 +139,73 @@ async function main(){
     for(const file of ['stop-test','starts','.isolated-control-test']) fs.rmSync(file,{force:true})
     fs.rmSync('private',{recursive:true,force:true})
   }
+}
+async function proxyFailures(api,file,registry,prior) {
+  const settings=()=>JSON.parse(fs.readFileSync('private/control-settings.json','utf8'))
+  const put=values=>fs.writeFileSync(file,JSON.stringify(values))
+  const fail=op=>fs.writeFileSync('private/fail',op)
+  const toggle=(enabled,status)=>api('engine',{enabled},status)
+  const off={...prior,ProxyEnable:0}
+  put(prior)
+  await toggle(true)
+  put({...registry(),ProxyEnable:0})
+  await toggle(false)
+  assert.deepEqual(registry(),off,'manual off must retain the old address and exceptions')
+  put(prior)
+  await toggle(true)
+  put({...registry(),ProxyOverride:'custom.test'})
+  await toggle(false)
+  assert.deepEqual(registry(),{...prior,ProxyOverride:'custom.test'})
+  for (const op of ['query','add:ProxyServer','add:ProxyOverride','add:ProxyEnable','ignore:add:ProxyEnable']) {
+    put(off)
+    fail(op)
+    await toggle(true,400)
+    fail('')
+    assert.equal((await api('state')).engineRunning,false)
+    assert(!settings().systemProxyEnabled)
+    assert.deepEqual(registry(),off,'rollback '+op)
+  }
+  for (const op of ['query','add:ProxyEnable','add:ProxyOverride','add:ProxyServer','ignore:add:ProxyOverride']) {
+    const original=op==='add:ProxyOverride'?prior:off
+    put(original)
+    await toggle(true)
+    fail(op)
+    await toggle(false,400)
+    assert(settings().proxyBackup,'missing recovery state for '+op)
+    assert((await api('state')).proxyRestorePending)
+    fail('')
+    for(let i=0;i<40 && settings().proxyBackup;i++) await delay(75)
+    assert(!settings().proxyBackup,'restore stalled for '+op)
+    assert.deepEqual(registry(),original,'incomplete restore '+op)
+  }
+  // Address and exceptions can both be absent on a clean Windows account.
+  put({})
+  await toggle(true)
+  fail('delete:ProxyOverride')
+  await toggle(false,400)
+  assert(settings().proxyBackup)
+  fail('')
+  await api('proxy/retry',{})
+  assert.deepEqual(registry(),{ProxyEnable:0})
+  put(off)
+  await toggle(true)
+  fail('takeover:add:ProxyEnable')
+  await toggle(false,400)
+  fail('')
+  await api('proxy/retry',{})
+  assert.deepEqual(registry(),{ProxyEnable:1,ProxyServer:'127.0.0.1:19998',ProxyOverride:'other.test'})
+  put({})
+  fail('notify')
+  const started=await toggle(true)
+  assert(started.state.engineRunning && started.state.windowsProxyOwned && started.state.proxyNotifyPending)
+  fail('')
+  assert.equal((await api('proxy/retry',{})).state.proxyNotifyPending,false)
+  fail('notify')
+  assert((await toggle(false)).state.proxyNotifyPending)
+  fail('')
+  assert.equal((await api('proxy/retry',{})).state.proxyNotifyPending,false)
+  assert.deepEqual(registry(),{ProxyEnable:0})
+  console.log('PASS: manual off, apply rollback, partial restore, retry and notification failures')
 }
 if(require.main===module) main().catch(e=>{console.error(e.message);process.exitCode=1})
 else fixture()

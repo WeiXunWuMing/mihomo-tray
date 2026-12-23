@@ -244,6 +244,7 @@ function refreshPlan(current,text,wms,mapping) {
   check(['🚀 节点选择','🔗 AI 前置','🤖 AI 链路','📥 下载节点'].every((n,i)=>groups?.[i]?.name===n),
     '节点分组已自定义，请手动导入')
   const before=nodesOf(config), hosts={...config.hosts}, priorId=nodeId(config)
+  const hidden=groups.map(g=>g.hidden)
   const info=importNodes(text,config,wms,mapping)
   check(!info.skipped,'有 '+info.skipped+' 个客户端节点缺少地址映射，已保留原配置，请稍后重试')
   if(wms && !info.client) {
@@ -261,19 +262,26 @@ function refreshPlan(current,text,wms,mapping) {
     previous.delete(p.name)
   }
   const removed=previous.size
-  if(!added&&!updated&&!removed) return {info,id:priorId,note:'节点无变化'}
-  // Keep unrelated hosts, ISP, routing rules, and comments outside managed lists.
-  for(const p of before) if(wms && p.name.includes('客户端') && !net.isIP(p.server)) delete hosts[p.server]
-  config.hosts={...hosts,...config.hosts}
-  doc.set('hosts',doc.createNode(config.hosts))
-  doc.set('proxies',doc.createNode(config.proxies))
-  for(const [i,g] of groups.entries()) {
-    if(![0,1,3].includes(i) && g.name!=='🔒 WMSXWD 客户端') continue
-    doc.setIn(['proxy-groups',i,'proxies'],doc.createNode(g.proxies))
-    if(g.hidden!==undefined) doc.setIn(['proxy-groups',i,'hidden'],g.hidden)
+  const changed=added || updated || removed
+  if(!changed && groups.every((g,i)=>g.hidden===hidden[i])) return {info,id:priorId,note:'节点无变化'}
+  if(changed) {
+    // Keep unrelated hosts, ISP, routing rules, and comments outside managed lists.
+    for(const p of before) if(wms && p.name.includes('客户端') && !net.isIP(p.server)) delete hosts[p.server]
+    config.hosts={...hosts,...config.hosts}
+    doc.set('hosts',doc.createNode(config.hosts))
+    doc.set('proxies',doc.createNode(config.proxies))
   }
-  return {config,content:doc.toString({lineWidth:0}),info,id:nodeId(config),
-    note:'新增 '+added+' · 变更 '+updated+' · 移除 '+removed}
+  for(const [i,g] of groups.entries()) {
+    if(changed && ([0,1,3].includes(i) || g.name==='🔒 WMSXWD 客户端'))
+      doc.setIn(['proxy-groups',i,'proxies'],doc.createNode(g.proxies))
+    if(g.hidden===hidden[i]) continue
+    const key=['proxy-groups',i,'hidden']
+    if(g.hidden===undefined) doc.deleteIn(key)
+    else doc.setIn(key,g.hidden)
+  }
+  const applied=doc.toJS({maxAliasCount:50})
+  return {config:applied,content:doc.toString({lineWidth:0}),info,id:nodeId(applied),
+    note:changed ? '新增 '+added+' · 变更 '+updated+' · 移除 '+removed : '已修复节点分组显示'}
 }
 async function main(){
   const mode=process.argv[2]

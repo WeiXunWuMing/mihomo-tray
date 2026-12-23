@@ -98,17 +98,44 @@
     mask.querySelector('[data-egress-raw]').value = ''
     mask.querySelector('[data-egress-save]').disabled = Boolean(saved)
   }
+  function renderEngine(root) {
+    root.querySelector('[data-setting="engine"]').className = `mi-switch ${state.engineRunning ? 'on' : ''}`
+    root.querySelector('[data-setting="engine"] b').textContent = state.engineRunning ? '开' : '关'
+    const note = root.querySelector('.mi-engine-note')
+    const retry = root.querySelector('[data-proxy-retry]')
+    retry.hidden = !state.proxyRestorePending && !state.proxyNotifyPending
+    retry.textContent = state.proxyRestorePending ? '重试恢复' : '重试刷新'
+    if (state.proxyRestorePending) note.textContent = '内核已停止，Windows 代理尚未恢复。已保留备份，正在重试。'
+    else if (state.proxyNotifyPending) note.textContent = (state.engineRunning ? '内核运行中' : '内核已停止') + '，设置已写入，Windows 刷新失败。将自动重试。'
+    else if (!state.engineRunning) note.textContent = '代理服务已停止，可以导入订阅或保存配置。'
+    else if (state.windowsProxyOwned) note.textContent = `Windows 系统代理已指向 127.0.0.1:${state.network.port}。修改配置前请关闭代理。`
+    else if (state.windowsProxyEnabled === false) note.textContent = '内核运行中，Windows 手动代理已关闭。'
+    else if (state.windowsProxyEnabled) note.textContent = '内核运行中，Windows 正在使用其他代理。'
+    else note.textContent = '内核运行中，尚未确认 Windows 代理状态。'
+    // Poll only during recovery, without resetting other cards or unfinished edits.
+    if (!retry.hidden && !retry.timer) {
+      const panel = mask
+      retry.timer = setTimeout(async () => {
+        const prior = state
+        const next = panel===mask && !retry.hidden && await api('/api/state').catch(()=>null)
+        retry.timer = null
+        if (panel!==mask || retry.hidden) return
+        const warning = note.textContent
+        if (next && prior===state) state=next
+        renderEngine(root)
+        if (retry.hidden && root.querySelector('.mi-status').textContent===warning) message('')
+      }, state.proxyRestorePending ? 2500 : 10000)
+    }
+  }
   function renderState() {
     if (!mask) return
     const root = mask.querySelector('.mi-content')
-    root.querySelector('[data-setting="engine"]').className = `mi-switch ${state.engineRunning ? 'on' : ''}`
-    root.querySelector('[data-setting="engine"] b').textContent = state.engineRunning ? '开' : '关'
+    renderEngine(root)
     for (const name of ['autostart', 'stats']) {
       const button = root.querySelector(`[data-setting="${name}"]`)
       const value = name === 'stats' ? state.statsRunning : state.autostart
       button.className = `mi-switch ${value ? 'on' : ''}`; button.querySelector('b').textContent = value ? '开' : '关'
     }
-    root.querySelector('.mi-engine-note').textContent = state.engineRunning ? `代理服务正在运行，Windows 系统代理已指向 127.0.0.1:${state.network?.port || 17901}。配置修改需要先关闭代理。` : '代理服务已停止，可以导入订阅或保存配置。'
     root.querySelector('[data-config-save]').disabled = state.engineRunning
     versions(mask)
     const saved = state.saved || {}
@@ -316,7 +343,7 @@
     mask = document.createElement('div'); mask.id = 'mihomo-control-mask'
     mask.innerHTML = `<div class="mihomo-control"><div class="mi-head"><div><h2>Mihomo 控制中心</h2><div class="mi-help">把常用操作放到这里，专业人员仍可直接编辑 config.yaml ${info('所有操作只连接本机 127.0.0.1，不会把控制接口暴露到局域网。')}</div></div><button class="mi-close">×</button></div><div class="mi-content"><div class="mi-status"></div>
       <h3>运行开关</h3><div class="mi-grid">
-        <div class="mi-card"><strong>代理服务 ${info('启动或停止本工具自己的 Mihomo，并联动 Windows 系统代理。不会接管其他 VPN 客户端。')}</strong><button class="mi-switch" data-setting="engine">本机 Mihomo <b>关</b></button><div class="mi-help mi-engine-note"></div></div>
+        <div class="mi-card"><strong>代理服务 ${info('开关控制本机内核。下方显示 Windows 手动代理的实际状态。')}</strong><button class="mi-switch" data-setting="engine">本机 Mihomo <b>关</b></button><div class="mi-help mi-engine-note" role="status"></div><button class="mi-button" data-proxy-retry hidden>重试刷新</button></div>
         <div class="mi-card"><strong>开机自启 ${info('写入当前 Windows 用户的启动项，不需要管理员权限。')}</strong><button class="mi-switch" data-setting="autostart">随 Windows 启动 <b>关</b></button><div class="mi-help">开机后静默启动本工具内核，需要时再打开面板。</div></div>
         <div class="mi-card"><strong>流量统计 ${info('只读采样本机连接表，收集规则未命中的域名，不会自动修改规则。')}</strong><button class="mi-switch" data-setting="stats">采样未命中域名 <b>关</b></button><div class="mi-help">报告位于 reports/traffic-stats.json。</div></div>
         <div class="mi-card"><strong>TUN 接管 ${info('让 Mihomo 接管系统路由，可覆盖没有系统代理设置的应用。需要管理员权限，默认关闭。')}</strong><button class="mi-switch" data-network="tun">TUN 模式 <b>关</b></button><div class="mi-help">保存后重启代理生效，失败时关闭该开关即可恢复普通模式。</div></div>
@@ -388,6 +415,16 @@
     mask.querySelector('.mi-close').onclick = closeSettings
     mask.onclick = event => { if (event.target === mask) closeSettings() }
     const engineButton = mask.querySelector('[data-setting="engine"]')
+    const retry = mask.querySelector('[data-proxy-retry]')
+    retry.onclick = async () => {
+      retry.disabled = true
+      try {
+        state = (await api('/api/proxy/retry', { method:'POST', body:'{}' })).state
+        renderState()
+        message(retry.hidden ? '已重新确认 Windows 代理设置' : mask?.querySelector('.mi-engine-note').textContent, !retry.hidden)
+      } catch (error) { message(error.message, true) }
+      finally { retry.disabled = false }
+    }
     engineButton.onclick = async () => {
       if (!state || engineButton.disabled) return
       engineButton.disabled = true
@@ -397,13 +434,14 @@
         const result = await api('/api/engine', { method: 'POST', body: JSON.stringify({ enabled }) })
         state = result.state
         renderState()
-        if (enabled) message('代理服务已启动')
+        if (state.proxyNotifyPending || (enabled && !state.windowsProxyOwned)) message(mask?.querySelector('.mi-engine-note').textContent, true)
+        else if (enabled) message('代理服务已启动')
         else if (state.windowsProxyEnabled === false) message('代理服务和 Windows 手动代理已关闭')
         else if (state.windowsProxyEnabled) message('代理服务已停止，Windows 手动代理仍开启，请检查原代理设置')
         else message('代理服务已停止，未能确认 Windows 手动代理状态')
       } catch (error) {
         try { state = await api('/api/state'); renderState() } catch {}
-        message(error.message, true)
+        message(state?.proxyRestorePending ? mask?.querySelector('.mi-engine-note').textContent : error.message, true)
       } finally { engineButton.disabled = false }
     }
     for (const name of ['autostart', 'stats']) mask.querySelector(`[data-setting="${name}"]`).onclick = () => { const current = name === 'stats' ? state.statsRunning : state.autostart; setting(name, !current) }

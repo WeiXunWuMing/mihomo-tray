@@ -18,7 +18,10 @@ function fixture() {
     if (cmd==='powershell.exe') {assert.match(args.at(-1),/InternetSetOption/);return {status:0}}
     assert.equal(cmd,'reg.exe')
     const name=args[3]
-    if(args[0]==='query') return name in registry ? {status:0,stdout:' '+name+' REG_SZ '+registry[name]} : {status:1}
+    if(args[0]==='query') {
+      const rows=Object.entries(registry).map(([k,v])=>'    '+k+'    '+(k==='ProxyEnable'?'REG_DWORD    0x'+v:'REG_SZ    '+v))
+      return {status:0,stdout:[args[1].replace('HKCU','HKEY_CURRENT_USER'),...rows,''].join('\r\n')}
+    }
     if(args[0]==='delete') delete registry[name]
     else registry[name]=args[args.indexOf('/d')+1]
     return {status:0}
