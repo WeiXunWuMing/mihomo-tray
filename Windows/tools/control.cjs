@@ -10,6 +10,7 @@ const crypto = require('node:crypto')
 const { spawn, spawnSync } = require('node:child_process')
 const yaml = require('yaml')
 const routes = require('./routes.cjs')
+const { readSecret } = require('./stats.cjs')
 
 const updates = require('./updates.cjs')
 const root = path.dirname(__dirname)
@@ -24,6 +25,8 @@ const rulesDir = path.join(root, 'rules')
 const profileStateFile = path.join(privateDir, 'profile-state.json')
 const mihomo = path.join(root, 'mihomo.exe')
 const node = process.execPath
+const system32 = path.join(process.env.SystemRoot,'System32')
+const powershell = path.join(system32,'WindowsPowerShell/v1.0/powershell.exe')
 const port = Number(process.env.MIHOMO_HELPER_PORT || 19092)
 const maxBody = 4 * 1024 * 1024
 const ruleFiles = ['domainset-download.txt', 'domainset-game-download.txt', 'non_ip-download.txt']
@@ -60,11 +63,6 @@ function saveSettings(settings) {
   const temp = `${settingsFile}.${process.pid}.tmp`
   fs.writeFileSync(temp, `${JSON.stringify(settings, null, 2)}\n`)
   fs.renameSync(temp, settingsFile)
-}
-
-function readSecret() {
-  if (!fs.existsSync(configFile)) return ''
-  return /^secret:\s*([^\s#]+)\s*$/mi.exec(fs.readFileSync(configFile, 'utf8'))?.[1] || ''
 }
 
 async function controllerAlive() {
@@ -122,7 +120,7 @@ function run(command, args, input = '', timeout = 30000) {
 }
 
 async function requireStopped() {
-  if (await controllerAlive()) throw new Error('请先关闭代理服务，再修改订阅或配置')
+  if (engine || await controllerAlive()) throw new Error('请先关闭代理服务，再修改订阅或配置')
 }
 
 function replaceConfig(content) {
@@ -136,6 +134,9 @@ function replaceConfig(content) {
 async function writeConfig(content, expected) {
   if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > maxBody) throw new Error('配置内容超过 4 MiB')
   await requireStopped()
+  const doc = yaml.parseDocument(content,{logLevel:'silent'})
+  if (doc.errors.length || !yaml.isMap(doc.contents)) throw new Error('无法读取配置文件，请检查 YAML 格式')
+  if (doc.has('mixed-port')) checkPort(Number(doc.get('mixed-port')))
   const result = await run(mihomo, ['-t', '-d', root, '-f', '-'], content, 20000)
   if (result.code !== 0) throw new Error(expected ? '分流规则校验失败，已保留原配置' : `内核校验失败：${(result.stderr || result.stdout).trim().slice(-500)}`)
   if (expected && fs.readFileSync(configFile, 'utf8') !== expected) throw new Error('本地配置已更改，请重新检查')
@@ -148,7 +149,7 @@ async function protectSource(value, decrypt=false) {
   const command = "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; " +
     "$b=[Convert]::FromBase64String([Console]::In.ReadToEnd()); " +
     "[Console]::Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::"+operation+"($b,$null,'CurrentUser')))"
-  const result = await run(path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe'),
+  const result = await run(powershell,
     ['-NoProfile','-NonInteractive','-Command',command],input,12000)
   if (result.code || !result.stdout) throw new Error('本机凭据保护失败')
   return decrypt ? JSON.parse(Buffer.from(result.stdout,'base64').toString('utf8')) : result.stdout
@@ -320,19 +321,26 @@ function savedProfiles() {
   return { subscription: { kind, savedAt, nodes }, egress, aiDefault }
 }
 
+function checkPort(number) {
+  if (!Number.isInteger(number) || number < 1 || number > 65535) throw new Error('代理端口必须是 1 到 65535 之间的整数')
+  if ([19091,19092,port].includes(number)) throw new Error('该端口由控制器或控制中心保留，请换一个端口')
+}
+
 async function saveNetwork(value) {
-  await requireStopped()
-  const c = yaml.parse(fs.readFileSync(configFile, 'utf8')) || {}
-  const port = value?.port === undefined ? readNetwork().port : Number(value.port)
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('代理端口必须是 1 到 65535 之间的整数')
+  const original = fs.readFileSync(configFile, 'utf8')
+  const doc = yaml.parseDocument(original,{logLevel:'silent'})
+  if (doc.errors.length || !yaml.isMap(doc.contents)) throw new Error('无法读取配置文件，请检查 YAML 格式')
+  const mixed = Number(value?.port === undefined ? doc.get('mixed-port') ?? 17901 : value.port)
+  checkPort(mixed)
   const allowLan = value?.allowLan === true
   const tun = value?.tun === true
-  c['mixed-port'] = port
-  c['allow-lan'] = allowLan
-  c['bind-address'] = allowLan ? '0.0.0.0' : '127.0.0.1'
-  c.tun = { ...(c.tun || {}), enable: tun, 'auto-route': tun, 'auto-detect-interface': tun }
-  if (tun && !c.tun.stack) c.tun.stack = 'mixed'
-  await writeConfig(yaml.stringify(c, { lineWidth: 0, aliasDuplicateObjects: false }))
+  doc.set('mixed-port',mixed)
+  doc.set('allow-lan',allowLan)
+  doc.set('bind-address',allowLan ? '0.0.0.0' : '127.0.0.1')
+  if (doc.get('tun') == null) doc.set('tun',doc.createNode({}))
+  for (const key of ['enable','auto-route','auto-detect-interface']) doc.setIn(['tun',key],tun)
+  if (tun && !doc.getIn(['tun','stack'])) doc.setIn(['tun','stack'],'mixed')
+  await writeConfig(doc.toString({lineWidth:0}),original)
   return readNetwork()
 }
 
@@ -417,13 +425,13 @@ async function updateRules(checkId) {
 }
 
 async function createShortcut() {
-  const result = await run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'manage.ps1'), 'CreateShortcut'], '', 15000)
+  const result = await run(powershell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'manage.ps1'), 'CreateShortcut'], '', 15000)
   if (result.code !== 0) throw new Error((result.stderr || result.stdout || '快捷方式创建失败').trim().slice(-500))
   return result.stdout.trim() || '已创建桌面快捷方式'
 }
 
 function reg(args) {
-  const result = spawnSync('reg.exe', args, { windowsHide: true, encoding: 'utf8', timeout:5000 })
+  const result = spawnSync(path.join(system32,'reg.exe'), args, { windowsHide: true, encoding: 'utf8', timeout:5000 })
   if (result.status !== 0) throw new Error((result.stderr || '注册表操作失败').trim())
   return result.stdout || ''
 }
@@ -475,7 +483,7 @@ function notifyProxyChange() {
     foreach ($option in 39,37) {
       if (![WinInet.Options]::InternetSetOption([IntPtr]::Zero,$option,[IntPtr]::Zero,0)) { exit 1 }
     }`
-  const result = spawnSync('powershell.exe', ['-NoProfile','-NonInteractive','-Command',command],
+  const result = spawnSync(powershell, ['-NoProfile','-NonInteractive','-Command',command],
     { windowsHide:true, timeout:5000 })
   return result.status === 0
 }
@@ -537,22 +545,27 @@ function setAutostart(enabled, settings) {
 
 async function startEngine() {
   if (!fs.existsSync(configFile)) throw new Error('请先导入订阅')
+  checkPort(readNetwork().port)
+  if (!readSecret()) throw new Error('未找到有效的控制器密钥，请检查配置文件')
   if (await controllerAlive()) {
     const settings = loadSettings()
     setSystemProxy(true, settings)
     if (settings.statsEnabled) startStats()
     return false
   }
-  if (engine && !engine.killed) return true
+  if (engine) throw new Error('内核进程仍在运行，控制器未响应，请先停止代理服务再重试')
   engine = spawn(mihomo, ['-d', root, '-f', configFile], { cwd: root, windowsHide: true, stdio: 'ignore' })
   const child = engine
+  child.once('error', () => { if (!child.pid && engine===child) engine = null })
   child.once('exit', () => {
+    if (engine !== child) return
     engine = null
+    stopStats()
     // Planned stops await exit and report restore errors to the caller.
     if (!child.killed) { try { setSystemProxy(false) } catch {} }
   })
-  // Geodata initialization can be slow on the first run. Keep the child alive while Mihomo finishes loading.
-  for (let i = 0; i < 100 && engine === child; i++) {
+  const deadline = Date.now()+30000
+  for (let i = 0; i < 100 && engine === child && Date.now()<deadline; i++) {
     if (await controllerAlive() && engine === child) {
       const settings = loadSettings()
       try { setSystemProxy(true, settings) }
@@ -566,7 +579,11 @@ async function startEngine() {
     }
     await new Promise(resolve => setTimeout(resolve, 300))
   }
-  throw new Error('代理服务启动失败，请检查配置文件')
+  if (engine === child) {
+    await stopChild(child)
+    throw new Error('启动超时，已停止本次启动的内核。请检查控制器端口 19091 和密钥')
+  }
+  throw new Error('代理服务启动失败，请检查配置文件和端口占用')
 }
 
 function stopChild(child) {
@@ -581,26 +598,31 @@ async function stopEngine() {
   const child = engine
   if (child) await stopChild(child)
   else if (await controllerAlive()) throw new Error('当前代理由其他进程启动，请在原窗口停止')
+  stopStats()
   setSystemProxy(false)
   return Boolean(child)
 }
 
 function startStats() {
   if (stats && !stats.killed) return
-  stats = spawn(node, [statsScript, '--duration', '0'], { cwd: root, windowsHide: true, stdio: 'ignore' })
-  stats.on('exit', () => { stats = null })
+  const child = spawn(node, [statsScript, '--duration', '0'], { cwd: root, windowsHide: true, stdio: 'ignore' })
+  stats = child
+  const clear = () => { if (stats===child) stats = null }
+  child.once('exit', clear)
+  child.once('error', clear)
 }
 
 function stopStats() { if (stats && !stats.killed) { stats.kill(); stats = null } }
 
 
 let updating = false, editing = 0, retired = false, checkInFlight
-let updateNote = ''
+let updateNote = '', updateFailed = false
 function checkUpdates() {
   if (!checkInFlight) checkInFlight = (async () => {
     updateNote = ''
+    updateFailed = false
     try { await updates.inspect(await controllerAlive() ? readNetwork().port : null) }
-    catch (e) { updateNote = '检查失败，请稍后重试'; throw new Error(updateNote) }
+    catch (e) { updateFailed = true; updateNote = '检查失败，请稍后重试'; throw new Error(updateNote) }
     finally { checkInFlight = null }
   })()
   return checkInFlight
@@ -639,6 +661,7 @@ async function applyUpdate(files, wasRunning) {
     await updates.install(files, () => replaceHelper(wasRunning))
     process.exit(0)
   } catch (e) {
+    updateFailed = true
     updateNote = e.message.includes('回滚') ? e.message : '更新未完成，已取消'
     if (!server.listening) server.listen(port, '127.0.0.1')
     try { if (wasRunning) await startEngine() } catch { updateNote += '，请重新启动代理' }
@@ -658,7 +681,8 @@ async function state(checkProxy = false) {
     configured: fs.existsSync(configFile),
     routeUpdates: true,
     subscriptionUpdate: refreshStatus(),
-    updates: { ...updates.status(), auto:!!settings.checkUpdates, note:updateNote, busy:updating },
+    updates: { ...updates.status(), auto:!!settings.checkUpdates, note:updateNote, failed:updateFailed, busy:updating },
+    helperPort: port,
     engineRunning,
     windowsProxyEnabled: proxy ? proxy.ProxyEnable===1 : null,
     windowsProxyOwned: Boolean(settings.systemProxyEnabled && proxy?.ProxyEnable===1 && proxy.ProxyServer===settings.appliedProxy),
@@ -666,6 +690,7 @@ async function state(checkProxy = false) {
     proxyNotifyPending: Boolean(settings.proxyNotifyPending),
     engineOwned: Boolean(engine && !engine.killed),
     statsRunning: Boolean(stats && !stats.killed),
+    statsEnabled: Boolean(settings.statsEnabled),
     autostart: Boolean(settings.autostart),
     reportAvailable: fs.existsSync(reportFile),
     network: readNetwork(),
@@ -779,7 +804,10 @@ async function syncSystemProxy() {
     if (updating || editing || owner !== engine) return
     const settings = loadSettings()
     if (alive && !settings.systemProxyEnabled) setSystemProxy(true, settings)
-    else if (!alive && !engine && (settings.systemProxyEnabled || settings.proxyBackup)) setSystemProxy(false, settings)
+    else if (!alive && !engine && (settings.systemProxyEnabled || settings.proxyBackup)) {
+      stopStats()
+      setSystemProxy(false, settings)
+    }
     else if (settings.proxyNotifyPending && Date.now()>=nextProxyNotification) refreshProxy(settings)
   } catch {} finally { proxySyncBusy = false }
 }

@@ -59,7 +59,7 @@ function main(config) {
   }
   if (clientNames.length) select(clientGroup,clientNames);
   select(first,(clientNames.length ? [clientGroup] : []).concat(vpn));
-  select(mainGroup,(clientNames.length ? [clientGroup] : []).concat(names,[first]));
+  select(mainGroup,names.concat(clientNames.length ? [clientGroup] : [],[first]));
   select(downloads,[first].concat(clientNames.length ? [clientGroup] : [],vpn));
   exceptions.forEach(host=>route("DOMAIN-SUFFIX",host,downloads));
   services.forEach(pair=>{

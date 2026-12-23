@@ -1,7 +1,9 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { TrafficLedger, normalizeHost, isUnmatched } = require('./stats.cjs')
+const { TrafficLedger, normalizeHost, isUnmatched, readSecret } = require('./stats.cjs')
+for (const value of ['mock',"'mock'",'"mock"']) assert.equal(readSecret('secret: '+value+' # local\r\n'),'mock')
+assert.equal(readSecret('secret: "mock\n'),'')
 
 assert.equal(normalizeHost('ChatGPT.COM.'), 'chatgpt.com')
 assert.equal(normalizeHost('https://chatgpt.com/path'), null)
@@ -32,4 +34,12 @@ assert.equal(chatgpt.routes.some(route => route.route === 'VPN 节点 -> ISP'), 
 const sniffed = report.domains.find(domain => domain.host === 'ipv4.icanhazip.com')
 assert.deepEqual([sniffed.connections, sniffed.download, sniffed.routes[0].route], [1, 30, 'ISP'])
 assert.equal(report.domains.length, 3)
+ledger.sample({connections:[]})
+assert.equal(ledger.previous.size,0)
+assert.deepEqual(ledger.report().domains,report.domains)
+for (let i=0;i<10000;i++) ledger.sample({connections:[{id:i,metadata:{host:'example.test'},chains:['ISP']}]})
+assert.equal(ledger.previous.size,1)
+assert.equal(ledger.report().domains.find(d=>d.host==='example.test').connections,10000)
+assert.equal(ledger.counted?.size || 0,0)
+assert.equal(ledger.countedRoutes?.size || 0,0)
 console.log('PASS: traffic stats aggregation, unmatched rules, domain filtering and no auto rule changes')

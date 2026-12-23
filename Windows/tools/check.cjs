@@ -17,7 +17,7 @@ const free = async () => { const s = net.createServer(); const p = await listen(
 async function testPanel() {
   const elements = new Map(), calls = []
   const get = key => {
-    if (!elements.has(key)) elements.set(key, { dataset: {}, querySelector: get, contains: () => true })
+    if (!elements.has(key)) elements.set(key, { dataset: {}, style:{}, querySelector: get, contains: () => true })
     return elements.get(key)
   }
   const parent = { appendChild: el => elements.set(el.id, el) }
@@ -40,8 +40,16 @@ async function testPanel() {
     document:{createElement:get, getElementById(){}, head:parent, body:parent}
   })
   get('mihomo-control-entry').onclick()
+  assert.equal(get('.mi-content').inert,true)
   await new Promise(resolve => setImmediate(resolve))
+  assert.equal(get('.mi-content').inert,false)
   assert.deepEqual(calls,['/api/state'])
+  for (const port of [19091,19092]) {
+    get('[data-network-port]').value=port
+    await get('[data-network-port-save]').onclick()
+    assert.match(get('.mi-status').textContent,/保留/)
+    assert.deepEqual(calls,['/api/state'])
+  }
   assert.doesNotMatch(get('div').innerHTML,/data-github-token|data-steam-direct/)
   assert.match(get('[data-saved-subscription]').textContent,/WMSXWD.*36/)
   assert.equal(get('[data-auto-wms]').hidden,false)
@@ -112,10 +120,11 @@ async function testPanel() {
     }
   }
   const before = { app:{version:'R10'},launcher:{version:'R10'},mihomo:{version:'1'},zashboard:{version:'2'} }
-  const update = { local:before, remote:{app:{version:'R11'}}, available:{software:['app'],core:[]}, id:'test',notes:'UI' }
-  const vm = { URL, location:{href:'http://127.0.0.1:19091/?mihomoToken=mock'}, window:{addEventListener(){},confirm:()=>false},
+  const update = { local:before, remote:{app:{version:'R11',sha:'new'}}, available:{software:['app'],core:[]}, id:'test',notes:'UI' }
+  let result = {local:before,available:{}}
+  const vm = { URL, AbortSignal, setTimeout:cb=>cb(), location:{href:'http://127.0.0.1:19091/?mihomoToken=mock'}, window:{addEventListener(){},confirm:()=>true},
     document:{createElement:get, getElementById(){}, head:parent, body:parent},
-    fetch: async url => ({ok:true,json:async()=>({updates:url.endsWith('check') ? update : {local:before,available:{}}})}) }
+    fetch: async url => ({ok:true,json:async()=>({updates:url.endsWith('check') ? update : result})}) }
   require('node:vm').runInNewContext(panelExtension,vm)
   get('mihomo-control-entry').onclick()
   await new Promise(resolve=>setImmediate(resolve))
@@ -124,11 +133,25 @@ async function testPanel() {
   assert.match(get('[data-versions-software]').textContent,/R10 → R11/)
   assert.equal(get('[data-install-software]').disabled,false)
   assert.equal(get('[data-install-core]').disabled,true)
-  await get('[data-install-software]').onclick()
+  const installed = { ...before, app:update.remote.app }
+  for (const [local,note] of [[before,'更新失败，文件已回滚'],[installed,'回滚不完整，请从备份恢复'],[installed,'更新已完成']]) {
+    await get('[data-update-check]').onclick()
+    result = {...update,local,note,available:local===before?update.available:{}}
+    await get('[data-install-software]').onclick()
+    const status=get('[data-update-status]').textContent
+    if (note.includes('回滚')) assert.equal(status,note)
+    else assert.match(status,/更新完成/)
+  }
   get('[data-import-kind]').value='normal'
   get('[data-import-kind]').onchange()
   assert.equal(get('[data-auto-wms]').hidden,true)
   assert.equal(get('[data-auto-normal]').hidden,false)
+  vm.fetch=async()=>{throw Error('offline')}
+  require('node:vm').runInNewContext(panelExtension,vm)
+  get('mihomo-control-entry').onclick()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(get('.mi-content').inert,true)
+  assert.match(get('.mi-status').textContent,/offline/)
 }
 
 async function test() {

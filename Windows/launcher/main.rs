@@ -38,7 +38,11 @@ fn main() {
     };
     let script = root.join("tools").join("manage.ps1");
     let action = if env::args().any(|arg| arg == "--background") { "LaunchBackground" } else { "Launch" };
-    let result = Command::new("powershell.exe")
+    let system_root = match env::var_os("SystemRoot").map(PathBuf::from) {
+        Some(path) if path.is_absolute() => path,
+        _ => { show_error("无法定位 Windows 系统目录。"); return; }
+    };
+    let result = Command::new(system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
         .creation_flags(CREATE_NO_WINDOW)
         .current_dir(&root)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])

@@ -52,8 +52,6 @@ class TrafficLedger {
     this.updatedAt = this.startedAt
     this.samples = 0
     this.previous = new Map()
-    this.counted = new Set()
-    this.countedRoutes = new Set()
     this.domains = new Map()
   }
 
@@ -62,6 +60,7 @@ class TrafficLedger {
     if (connections.length > maxConnections) throw new Error('连接数量超过安全上限')
     this.samples++
     this.updatedAt = new Date().toISOString()
+    const active = new Map()
     for (const connection of connections) {
       const metadata = connection?.metadata || {}
       const host = normalizeHost(metadata.host) || normalizeHost(metadata.sniffHost)
@@ -69,38 +68,33 @@ class TrafficLedger {
       const key = connectionKey(connection, host)
       const download = numberValue(connection.download ?? connection.downloadTotal)
       const upload = numberValue(connection.upload ?? connection.uploadTotal)
-      const previous = this.previous.get(key)
+      const previous = active.get(key) || this.previous.get(key)
       const deltaDownload = previous ? Math.max(0, download - previous.download) : 0
       const deltaUpload = previous ? Math.max(0, upload - previous.upload) : 0
       const record = this.domains.get(host) || {
         host, download: 0, upload: 0, connections: 0, unmatchedConnections: 0,
         rules: new Map(), routes: new Map(), firstSeen: this.updatedAt, lastSeen: this.updatedAt
       }
-      if (!previous) {
-        this.previous.set(key, { download, upload })
-      } else {
-        record.download += Math.max(0, download - previous.download)
-        record.upload += Math.max(0, upload - previous.upload)
-        previous.download = download
-        previous.upload = upload
-      }
+      record.download += deltaDownload
+      record.upload += deltaUpload
       record.lastSeen = this.updatedAt
       const label = ruleLabel(connection)
       const route = routeLabel(connection)
       record.rules.set(label, (record.rules.get(label) || 0) + 1)
       const routeRecord = record.routes.get(route) || { route, connections: 0, download: 0, upload: 0 }
-      const routeKey = `${key}|${route}`
-      if (!this.countedRoutes.has(routeKey)) { routeRecord.connections++; this.countedRoutes.add(routeKey) }
+      const routes = previous?.routes || new Set()
+      if (!routes.has(route)) { routeRecord.connections++; routes.add(route) }
+      active.set(key, {download, upload, routes})
       routeRecord.download += deltaDownload
       routeRecord.upload += deltaUpload
       record.routes.set(route, routeRecord)
-      if (!this.counted.has(key)) {
+      if (!previous) {
         record.connections++
         if (isUnmatched(connection)) record.unmatchedConnections++
-        this.counted.add(key)
       }
       this.domains.set(host, record)
     }
+    this.previous = active
   }
 
   report() {
@@ -155,12 +149,8 @@ function controllerUrl(value) {
   return url.toString().replace(/\/$/, '')
 }
 
-function readSecret() {
-  const secret = process.env.MIHOMO_SECRET
-  if (secret) return secret
-  if (!fs.existsSync(privateFile)) return ''
-  const text = fs.readFileSync(privateFile, 'utf8')
-  return /^secret:\s*([^\s#]+)\s*$/mi.exec(text)?.[1] || ''
+function readSecret(text = fs.existsSync(privateFile) ? fs.readFileSync(privateFile, 'utf8') : '') {
+  return /^secret:[ \t]*(["']?)([^\s#'"]+)\1(?:[ \t]+#.*)?[ \t]*$/mi.exec(text)?.[2] || ''
 }
 
 async function readConnections(base, secret) {
@@ -191,7 +181,7 @@ async function main() {
     console.log('用法：node stats.cjs [--once] [--interval 秒] [--duration 秒] [--output 文件]')
     return
   }
-  const secret = readSecret()
+  const secret = process.env.MIHOMO_SECRET || readSecret()
   if (!secret || /[\r\n]/.test(secret)) throw new Error('未找到控制器密钥。请先导入配置，或在当前 PowerShell 会话设置 MIHOMO_SECRET')
   const base = controllerUrl(args.controller)
   const output = args.output ? path.resolve(args.output) : defaultOutput
@@ -203,8 +193,9 @@ async function main() {
     try {
       ledger.sample(await readConnections(base, secret))
       failures = 0
-      saveReport(output, ledger.report())
-      process.stdout.write(`\r采样 ${ledger.samples} 次，域名 ${ledger.domains.size} 个，未命中 ${ledger.report().unmatched.length} 个`)
+      const report = ledger.report()
+      saveReport(output, report)
+      process.stdout.write(`\r采样 ${ledger.samples} 次，域名 ${ledger.domains.size} 个，未命中 ${report.unmatched.length} 个`)
     } catch (error) {
       failures++
       if (failures >= 3 && ledger.samples === 0) throw error
@@ -222,4 +213,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1
 })
 
-module.exports = { TrafficLedger, normalizeHost, isUnmatched, ruleLabel, routeLabel, parseArgs }
+module.exports = { TrafficLedger, normalizeHost, isUnmatched, ruleLabel, routeLabel, parseArgs, readSecret }

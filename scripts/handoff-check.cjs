@@ -10,7 +10,11 @@ function fixture() {
   assert(fs.existsSync('.isolated-control-test'))
   const spawn = cp.spawn
   let engine
+  const timer=global.setTimeout
+  global.setTimeout=(fn,ms,...args)=>timer(fn,ms===300 ? 2 : ms,...args)
   cp.spawnSync = (cmd,args) => {
+    assert(path.isAbsolute(cmd))
+    cmd=path.basename(cmd)
     const fault='private/fail'
     const op=cmd==='powershell.exe'?'notify':args[0]==='query'?'query':args[0]+':'+args[3]
     const error=fs.existsSync(fault) && fs.readFileSync(fault,'utf8')
@@ -44,6 +48,11 @@ function fixture() {
     return {status:0}
   }
   cp.spawn = (cmd,args,options) => {
+    if (path.basename(args[0])==='stats.cjs') {
+      const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{...options,env:{...process.env,NODE_OPTIONS:''}})
+      fs.appendFileSync('private/samplers',child.pid+'\n')
+      return child
+    }
     if (path.basename(cmd)==='mihomo.exe') {
       engine=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{...options, env:{...process.env,NODE_OPTIONS:''}})
       fs.appendFileSync('starts',process.pid+' '+engine.pid+'\n')
@@ -52,10 +61,13 @@ function fixture() {
     assert.equal(path.basename(args[0]),'control.cjs')
     return spawn(cmd,args,options)
   }
-  global.fetch = async () => ({ok:!!engine && !engine.killed && engine.exitCode===null})
+  global.fetch = async (url,opts) => {
+    assert.equal(opts.headers.Authorization,'Bearer fake')
+    return {ok:!!engine && !engine.killed && engine.exitCode===null && !fs.existsSync('private/unready')}
+  }
   require('node:https').get=(url,opts,callback)=>{
     const file=path.basename(url.pathname)
-    assert(['manifest.json','app.gz'].includes(file))
+    assert(['manifest.json','app.gz','launcher.gz'].includes(file))
     const stream=require('node:stream').Readable.from([fs.readFileSync(path.join(process.env.TEST_RELEASE,file))])
     stream.statusCode=200
     callback(stream)
@@ -79,7 +91,8 @@ async function main(){
   fs.writeFileSync('tools/versions.json',JSON.stringify(test))
   fs.writeFileSync('.isolated-control-test','1')
   fs.mkdirSync('private')
-  fs.writeFileSync('private/config.yaml','secret: fake\nmixed-port: 32100\n')
+  const config="secret: 'fake'\nmixed-port: 32100\n"
+  fs.writeFileSync('private/config.yaml',config)
   const regFile='private/registry.json'
   const registry=()=>JSON.parse(fs.readFileSync(regFile,'utf8'))
   const same=!!process.env.TEST_ROLLBACK
@@ -108,10 +121,11 @@ async function main(){
       if(!next || next.updates.busy || !next.engineOwned) continue
       if(process.env.TEST_ROLLBACK) {
         assert.match(next.updates.note,/回滚/)
+        assert.equal(next.updates.failed,true)
         assert.equal(next.updates.local.app.rev,test.app.rev)
       } else assert.equal(next.updates.local.app.rev,test.app.rev+1)
       assert.equal(fs.readFileSync('starts','utf8').trim().split('\n').length,2)
-      assert.equal(fs.readFileSync('private/config.yaml','utf8'),'secret: fake\nmixed-port: 32100\n')
+      assert.equal(fs.readFileSync('private/config.yaml','utf8'),config)
       const stopped=await api('engine',{enabled:false})
       assert.equal(stopped.state.engineRunning,false)
       assert.equal(stopped.state.windowsProxyEnabled,!same)
@@ -126,6 +140,7 @@ async function main(){
       assert.deepEqual(registry(),other)
       assert.equal(fs.readFileSync('private/notifications','utf8'),'11111')
       if (same) await proxyFailures(api,regFile,registry,{...prior,ProxyServer:'127.0.0.1:32101'})
+      else await checkLifecycle(api,registry,other)
       console.log('PASS: isolated '+(process.env.TEST_ROLLBACK?'helper rollback':'helper handoff')+' with running engine stub')
       return
     }
@@ -139,6 +154,24 @@ async function main(){
     for(const file of ['stop-test','starts','.isolated-control-test']) fs.rmSync(file,{force:true})
     fs.rmSync('private',{recursive:true,force:true})
   }
+}
+async function checkLifecycle(api,registry,prior) {
+  fs.writeFileSync('private/unready','')
+  const failed=await api('engine',{enabled:true},400)
+  assert.match(failed.error,/启动超时/)
+  const idle=await api('state')
+  assert(!idle.engineRunning && !idle.engineOwned)
+  assert.deepEqual(registry(),prior)
+  fs.unlinkSync('private/unready')
+  assert((await api('engine',{enabled:true})).state.windowsProxyOwned)
+  assert((await api('setting',{name:'stats',value:true})).state.statsRunning)
+  const paused=(await api('engine',{enabled:false})).state
+  assert(paused.statsEnabled && !paused.statsRunning)
+  assert((await api('engine',{enabled:true})).state.statsRunning)
+  assert.equal(fs.readFileSync('private/samplers','utf8').trim().split('\n').length,2)
+  await api('engine',{enabled:false})
+  assert.deepEqual(registry(),prior)
+  console.log('PASS: startup timeout cleanup, retry, stats pause and resume')
 }
 async function proxyFailures(api,file,registry,prior) {
   const settings=()=>JSON.parse(fs.readFileSync('private/control-settings.json','utf8'))

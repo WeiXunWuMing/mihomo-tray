@@ -15,6 +15,8 @@ function fixture() {
   const https=require('node:https'), http=require('node:http'), {Readable}=require('node:stream')
   const registry = {}
   cp.spawnSync=(cmd,args)=>{
+    assert(require('node:path').isAbsolute(cmd))
+    cmd=require('node:path').basename(cmd)
     if (cmd==='powershell.exe') {assert.match(args.at(-1),/InternetSetOption/);return {status:0}}
     assert.equal(cmd,'reg.exe')
     const name=args[3]
@@ -113,7 +115,7 @@ async function test(){
   c.hosts['custom.example.org']='192.0.2.88'
   setExit(c,{name:'ISP',type:'socks5',server:'192.0.2.9',port:12345})
   fs.mkdirSync('private')
-  fs.writeFileSync(configFile,'# local comment\n'+yaml.stringify(c))
+  fs.writeFileSync(configFile,'# local comment\n'+yaml.stringify(c).replace('secret: '+key,'secret: "'+key+'"'))
   const mode=name=>fs.writeFileSync('private/mode',name)
   const count=name=>read('private/events').split('\n').filter(v=>v===name).length
   mode('ok')

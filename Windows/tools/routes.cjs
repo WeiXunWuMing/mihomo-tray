@@ -60,7 +60,7 @@ function mergeDirect(doc, c, bytes, changed) {
   }
   // R14 stamped the same lines with only a digest, starting at the Steam category.
   const { count, hash } = legacy
-    ? { count: at - c.rules.indexOf('GEOSITE,steam,DIRECT'), hash: c['x-kit-steam'] }
+    ? { count: at - c.rules.lastIndexOf('GEOSITE,steam,DIRECT', at-1), hash: c['x-kit-steam'] }
     : managed ? c['x-kit-direct'] || {} : { count: 0 }
   const before = c.rules.slice(at-count, at)
   if ((legacy || managed) && ((legacy && managed) || !Number.isInteger(count) ||

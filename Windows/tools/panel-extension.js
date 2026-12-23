@@ -69,6 +69,7 @@
     const next = await api('/api/state')
     if (!panel || panel !== mask) return
     state = next
+    panel.querySelector('.mi-content').inert = false
     renderState()
     const { subscription, egress = {} } = state.saved || {}
     if (reset !== 'egress') {
@@ -133,8 +134,9 @@
     renderEngine(root)
     for (const name of ['autostart', 'stats']) {
       const button = root.querySelector(`[data-setting="${name}"]`)
-      const value = name === 'stats' ? state.statsRunning : state.autostart
-      button.className = `mi-switch ${value ? 'on' : ''}`; button.querySelector('b').textContent = value ? '开' : '关'
+      const value = name === 'stats' ? state.statsEnabled ?? state.statsRunning : state.autostart
+      button.className = `mi-switch ${value ? 'on' : ''}`
+      button.querySelector('b').textContent = !value ? '关' : name==='stats' && !state.statsRunning ? '已暂停' : '开'
     }
     root.querySelector('[data-config-save]').disabled = state.engineRunning
     versions(mask)
@@ -181,6 +183,7 @@
   async function networkSetting(name, value) {
     try {
       if (name === 'port' && (!Number.isInteger(value) || value < 1 || value > 65535)) throw new Error('代理端口必须是 1 到 65535 之间的整数')
+      if (name === 'port' && [19091,19092,state.helperPort].includes(value)) throw new Error('该端口由控制器或控制中心保留，请换一个端口')
       if (name === 'tun' && value && !confirm('TUN 会接管系统路由，需要管理员权限，可能短暂改变网络。确定继续吗？')) return
       if (name === 'lan' && value && !confirm('允许局域网后，同一局域网设备可以连接本机代理端口。确定继续吗？')) return
       await stopBeforeEdit()
@@ -230,6 +233,7 @@
     }
   }
   const componentNames = { app:'控制中心', launcher:'启动器', mihomo:'Mihomo', zashboard:'Zashboard' }
+  const updateFailed = u => u?.failed ?? (!!u?.note && u.note !== '更新已完成')
   function versions(panel) {
     const u = state.updates
     const auto = panel.querySelector('[data-update-auto]')
@@ -247,7 +251,9 @@
       button.textContent = changed.length ? '更新'+changed.map(k => componentNames[k]).join('、') : '暂不可更新'
     }
     const hasUpdate = u && Object.values(u.available).some(list => list.length)
-    panel.querySelector('[data-update-status]').textContent = u?.busy ? '正在安装，请保持窗口打开' :
+    const status = panel.querySelector('[data-update-status]')
+    status.style.color = !u?.busy && updateFailed(u) ? '#b91c1c' : ''
+    status.textContent = u?.busy ? '正在安装，请保持窗口打开' : updateFailed(u) ? u.note :
       hasUpdate ? '更新说明\n'+u.notes : u?.note || (u?.id ? '已是最新版本' : '尚未检查软件版本')
   }
 
@@ -279,10 +285,11 @@
           if (!next?.updates || next.updates.busy) continue
           state = next
           versions(panel)
+          if (updateFailed(next.updates)) return
           if (changed.every(k=>next.updates.local[k].sha === u.remote[k].sha)) {
             note.textContent = '更新完成'+(next.engineRunning ? '，正在刷新面板' : '，请按需开启代理')
             if (next.engineRunning) location.reload()
-          }
+          } else note.textContent = '更新未完成，请重新检查软件版本'
           return
         }
         throw new Error('连接超时，请重新打开启动器核对版本')
@@ -345,7 +352,7 @@
       <h3>运行开关</h3><div class="mi-grid">
         <div class="mi-card"><strong>代理服务 ${info('开关控制本机内核。下方显示 Windows 手动代理的实际状态。')}</strong><button class="mi-switch" data-setting="engine">本机 Mihomo <b>关</b></button><div class="mi-help mi-engine-note" role="status"></div><button class="mi-button" data-proxy-retry hidden>重试刷新</button></div>
         <div class="mi-card"><strong>开机自启 ${info('写入当前 Windows 用户的启动项，不需要管理员权限。')}</strong><button class="mi-switch" data-setting="autostart">随 Windows 启动 <b>关</b></button><div class="mi-help">开机后静默启动本工具内核，需要时再打开面板。</div></div>
-        <div class="mi-card"><strong>流量统计 ${info('只读采样本机连接表，收集规则未命中的域名，不会自动修改规则。')}</strong><button class="mi-switch" data-setting="stats">采样未命中域名 <b>关</b></button><div class="mi-help">报告位于 reports/traffic-stats.json。</div></div>
+        <div class="mi-card"><strong>流量统计 ${info('只读采样本机连接表，收集规则未命中的域名，不会自动修改规则。报告位于 reports/traffic-stats.json。')}</strong><button class="mi-switch" data-setting="stats">采样未命中域名 <b>关</b></button><div class="mi-help">代理停止时暂停采样，下次启动自动恢复。</div></div>
         <div class="mi-card"><strong>TUN 接管 ${info('让 Mihomo 接管系统路由，可覆盖没有系统代理设置的应用。需要管理员权限，默认关闭。')}</strong><button class="mi-switch" data-network="tun">TUN 模式 <b>关</b></button><div class="mi-help">保存后重启代理生效，失败时关闭该开关即可恢复普通模式。</div></div>
         <div class="mi-card"><strong>局域网连接 ${info('打开后监听 0.0.0.0，同一局域网设备可使用当前代理端口。默认关闭。')}</strong><button class="mi-switch" data-network="lan">允许局域网 <b>关</b></button><div class="mi-help">只改变 Mihomo 入站监听，不会暴露控制面板。</div></div>
         <div class="mi-card"><strong>本机代理端口 ${info('Windows 系统代理会跟随这里的端口。默认 17901，也可以改成常用的 7891。')}</strong><div class="mi-row"><input class="mi-input" type="number" min="1" max="65535" inputmode="numeric" data-network-port><button class="mi-button" data-network-port-save>保存端口</button></div><div class="mi-help">修改前会停止代理，保存后重新打开代理服务。</div></div>
@@ -407,6 +414,7 @@
       <h3>流量统计</h3><div class="mi-card"><button class="mi-button" data-report>刷新统计</button><button class="mi-button mi-copy" data-report-copy disabled>一键复制</button><div class="mi-stat-grid" data-stat-grid><div class="mi-stat"><b>—</b><small>域名</small></div><div class="mi-stat"><b>—</b><small>未命中</small></div><div class="mi-stat"><b>—</b><small>采样次数</small></div></div><table class="mi-table"><thead><tr><th>域名</th><th>流量</th><th>连接</th><th>实际链路</th></tr></thead><tbody data-report-table><tr><td colspan="4">尚未读取报告</td></tr></tbody></table></div>
     </div></div>`
     document.body.appendChild(mask)
+    mask.querySelector('.mi-content').inert = true
     const closeSettings = () => {
       mask.remove()
       mask = null
@@ -444,7 +452,10 @@
         message(state?.proxyRestorePending ? mask?.querySelector('.mi-engine-note').textContent : error.message, true)
       } finally { engineButton.disabled = false }
     }
-    for (const name of ['autostart', 'stats']) mask.querySelector(`[data-setting="${name}"]`).onclick = () => { const current = name === 'stats' ? state.statsRunning : state.autostart; setting(name, !current) }
+    for (const name of ['autostart', 'stats']) mask.querySelector(`[data-setting="${name}"]`).onclick = () => {
+      const current = name === 'stats' ? state.statsEnabled ?? state.statsRunning : state.autostart
+      return setting(name, !current)
+    }
     for (const name of ['tun', 'lan']) mask.querySelector(`[data-network="${name}"]`).onclick = () => { const current = name === 'tun' ? state.network?.tun === true : state.network?.allowLan === true; networkSetting(name, !current) }
     mask.querySelector('[data-network-port-save]').onclick = () => networkSetting('port', Number(mask.querySelector('[data-network-port]').value))
     mask.querySelector('[data-create-shortcut]').onclick = async () => { try { const result=await api('/api/shortcut',{method:'POST',body:'{}'}); message(result.message || '已创建桌面快捷方式') } catch (error) { message(error.message, true) } }
@@ -518,7 +529,9 @@
         versions(opened)
         if (next.updates.id || next.updates.note) return
       }
-    }).catch(error => message(error.message, true))
+    }).catch(error => {
+      if (mask===opened) message(error.message + '，请关闭设置后重试', true)
+    })
   }
   entry.onclick = createModal
 })()

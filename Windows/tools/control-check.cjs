@@ -15,6 +15,7 @@ const control = path.join(__dirname, 'control.cjs')
 const port = 19192
 // Feed the real rule checker local fixtures. No GitHub or system-proxy changes.
 const offline = `
+  global.fetch=async()=>({ok:false})
   require('node:https').get = (url, options, reply) => {
     const fs = require('node:fs')
     const name = require('node:path').basename(url.pathname)
@@ -139,6 +140,13 @@ async function request(pathname, tokenValue, checkId) {
     assert.equal((await check()).body.updateAvailable,false)
     const upgraded = mergeRoutes(yaml.stringify(legacy),{'direct.yaml':fs.readFileSync(directFile)})
     assert.deepEqual(yaml.parse(upgraded.content),yaml.parse(fs.readFileSync(file,'utf8')))
+    const manualLegacy = structuredClone(legacy)
+    manualLegacy.rules.unshift(lines[0])
+    const migrated = yaml.parse(mergeRoutes(yaml.stringify(manualLegacy),remote).content)
+    assert.equal(migrated.rules[0],lines[0])
+    assert.equal(migrated.rules.filter(line=>line===lines[0]).length,1)
+    assert.equal(migrated['x-kit-steam'],undefined)
+    assert.equal(migrated['x-kit-direct'].count,1)
     for (const bad of ['MATCH,DIRECT','DOMAIN-SUFFIX,chatgpt.com,DIRECT','DOMAIN,steamstatic.com,ISP',
       'DOMAIN-SUFFIX,akamaihd.net,DIRECT','DOMAIN,steamstatic.com.example.org,DIRECT']) {
       assert.throws(()=>mergeRoutes(after,{'direct.yaml':bytes+'  - '+bad+'\n'}),/direct.yaml/)

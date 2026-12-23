@@ -16,8 +16,9 @@ fs.mkdirSync(privateDir)
 const config = yaml.parse(fs.readFileSync(path.join(__dirname, 'template.yaml'), 'utf8'))
 config.proxies = [{ name: 'mock', type: 'http', server: '127.0.0.1', port: 1 }]
 for (const group of config['proxy-groups']) group.proxies = ['mock']
-fs.writeFileSync(configFile, yaml.stringify(config))
-const child = spawn(process.execPath, [control], { cwd: root, env: { ...process.env, MIHOMO_HELPER_PORT: String(port) }, stdio: 'ignore' })
+const original='# local\n'+yaml.stringify(config).replace('mixed-port: 17901','mixed-port: 17901 # port')
+fs.writeFileSync(configFile, original)
+const child = spawn(process.execPath, ['-e','global.fetch=async()=>({ok:false});require(process.argv[1])',control], { cwd: root, env: { ...process.env, MIHOMO_HELPER_PORT: String(port) }, stdio: 'ignore' })
 
 async function request(pathname, options = {}) {
   const token = fs.readFileSync(path.join(privateDir, 'control.token'), 'utf8').trim()
@@ -31,10 +32,18 @@ async function request(pathname, options = {}) {
     const initial = await request('/api/network')
     assert.equal(initial.status, 200)
     assert.equal(initial.body.port, 17901)
+    for(const reserved of [19091,19092,port]){
+      for (const [endpoint,payload] of [['network',{port:reserved}],['config',{content:original.replace('17901',String(reserved))}]]) {
+        const denied=await request('/api/'+endpoint,{method:'POST',body:JSON.stringify(payload)})
+        assert.equal(denied.status,400)
+        assert.match(denied.body.error,/保留/)
+        assert.equal(fs.readFileSync(configFile,'utf8'),original)
+      }
+    }
     const changed = await request('/api/network', { method: 'POST', body: JSON.stringify({ port: 7891, allowLan: false, tun: false }) })
     assert.equal(changed.status, 200)
     assert.equal(changed.body.network.port, 7891)
-    assert.match(fs.readFileSync(configFile, 'utf8'), /mixed-port: 7891/)
+    assert.match(fs.readFileSync(configFile, 'utf8'), /# local[\s\S]*mixed-port: 7891 # port/)
     console.log('PASS: configurable mixed-port and network state')
   } finally {
     child.kill()

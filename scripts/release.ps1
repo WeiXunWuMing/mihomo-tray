@@ -52,6 +52,8 @@ foreach ($test in 'check','stats-check','control-check','subscription-check','po
     & $node "$stage\tools\$test.cjs"
     if ($LASTEXITCODE) { throw "Test failed $test" }
 }
+& $node "$PSScriptRoot\windows-check.cjs" $stage
+if ($LASTEXITCODE) { throw 'Windows integration test failed' }
 if (Test-Path -LiteralPath "$out\app.gz") {
     Push-Location -LiteralPath $stage
     try {
