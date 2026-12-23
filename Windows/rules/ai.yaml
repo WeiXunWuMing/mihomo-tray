@@ -1,0 +1,3 @@
+rules:
+  - DOMAIN,robinfrontend-pa.googleapis.com,🤖 AI 链路
+  - DOMAIN,robinfrontend-pa.googleapis.com,REJECT
