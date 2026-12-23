@@ -61,6 +61,9 @@ async function test(){
     foreach ($value in '7891','"7891"','7891    # custom') {
       if ((Get-MixedPort ('mixed-port: '+$value+[Environment]::NewLine+'mode: rule')) -ne 7891) {throw 'mixed-port'}
     }
+    $blocked=$false
+    try { Get-MixedPort 'mode: rule' } catch { $blocked=$true }
+    if (!$blocked) { throw 'missing mixed-port' }
     foreach ($value in '19091','19092','0','7891#bad','invalid') {
       $blocked=$false
       try { Get-MixedPort ('mixed-port: '+$value) } catch { $blocked=$true }
@@ -72,6 +75,15 @@ async function test(){
     $blocked=$false
     try { Ensure-ControllerSecret } catch { $blocked=$_.Exception.Message -match '未修改密钥' }
     if (!$blocked) { throw 'live secret repair' }
+    function Get-Process { [pscustomobject]@{Path=$null} }
+    $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+    $listener.Start()
+    try {
+      $body=(Get-Command Ensure-ControllerSecret).ScriptBlock.ToString().Replace('19091',[string]$listener.LocalEndpoint.Port)
+      $blocked=$false
+      try { & ([scriptblock]::Create($body)) } catch { $blocked=$_.Exception.Message -match '未修改密钥' }
+      if (!$blocked) {throw 'inaccessible elevated core'}
+    } finally { $listener.Stop() }
     foreach ($q in @('',"'",'"')) {
       if ((Get-ControllerSecret ('secret: '+$q+$key+$q+' # comment')) -ne $key) {throw 'incorrect secret'}
     }

@@ -7,13 +7,16 @@ const { gzipSync } = require('node:zlib')
 const assert = require('node:assert/strict')
 const repo = path.resolve(__dirname,'..')
 const src = path.join(repo,'Windows')
-const { allowed, appFiles, hash, verify, verifyRules, unpack } = require(path.join(src,'tools/updates.cjs'))
+const { allowed, appFiles, hash, verify, ruleSequence, verifyRules, unpack } = require(path.join(src,'tools/updates.cjs'))
 const routes = require(path.join(src,'tools/routes.cjs'))
 const [stage, output, prev, notesFile] = process.argv.slice(2)
-function sign(payload) {
+function sign(payload,rev) {
   const key=crypto.createPrivateKey({key:Buffer.from(fs.readFileSync(0,'utf8').trim(),'base64'),type:'pkcs8',format:'der'})
   const signature=crypto.sign(null,Buffer.from(payload),key).toString('base64')
-  return JSON.stringify({payload,signature})
+  if (!rev) return JSON.stringify({payload,signature})
+  // Keep the v1 signature for R19 clients.
+  const sequenceSignature=crypto.sign(null,ruleSequence(rev,payload),key).toString('base64')
+  return JSON.stringify({payload,signature,rev,sequenceSignature})
 }
 const ruleManifest=path.join(src,'rules/manifest.json')
 const rules={}
@@ -27,7 +30,9 @@ for(const name of routes.ruleFiles) {
   }
 }
 if (stage==='--sign-rules') {
-  const signed=sign(routes.manifest(rules))
+  const previous=fs.readFileSync(ruleManifest)
+  const rev=verifyRules(previous).rev+1
+  const signed=sign(routes.manifest(rules),rev)
   verifyRules(signed,rules)
   fs.writeFileSync(ruleManifest,signed+'\n')
   return
@@ -35,6 +40,9 @@ if (stage==='--sign-rules') {
 verifyRules(fs.readFileSync(ruleManifest),rules)
 const last = prev === '-' ? null : verify(fs.readFileSync(prev))
 const release = (last?.release ?? 9)+1
+const tag=path.basename(output)
+assert(/^v\d+\.\d+\.\d+$/.test(tag))
+const version=tag.slice(1)
 const file = name => path.join(stage,name)
 const read = name => fs.readFileSync(file(name))
 const write = (name,b) => fs.writeFileSync(file(name),b)
@@ -62,7 +70,7 @@ for (const name of ['rules/.revision','tools/使用说明.txt','tools/check.cjs'
 const html = read(index).toString().replace(/<script\s+src="\.\/mihomo-control\.js(?:\?[^" ]*)?"\s*><\/script>/g,'')
 assert(html.includes('</body>'))
 write(index,html)
-const versions = {app:'R'+release, launcher:'R'+release, mihomo:'v1.19.33', zashboard:'v3.30.0'}
+const versions = {app:version, launcher:version, mihomo:'v1.19.33', zashboard:'v3.30.0'}
 const items = {}, changed = []
 for (const [kind, names] of Object.entries(groups)) {
   const data = {}
@@ -71,7 +79,7 @@ for (const [kind, names] of Object.entries(groups)) {
     data[name]=read(name).toString('base64')
   }
   const bytes=gzipSync(JSON.stringify(data),{level:6})
-  const item={rev:release,version:versions[kind],size:bytes.length,sha:hash(bytes)}
+  const item={rev:release,tag,version:versions[kind],size:bytes.length,sha:hash(bytes)}
   if (kind==='mihomo') item.coreHash=hash(read('mihomo.exe'))
   const test = unpack(kind,bytes,item)
   for (const name of names) assert.deepEqual(test.get(name),read(name))
@@ -86,7 +94,10 @@ assert(changed.length,'No software changes. Publish rule changes separately.')
 const notes = notesFile ? fs.readFileSync(notesFile,'utf8').trim() :
   '更新组件 · '+changed.map(k=>({app:'控制中心',launcher:'启动器',mihomo:'Mihomo',zashboard:'Zashboard'}[k])).join('、')
 assert(notes && notes.length<=2500 && !/(?:[a-z]:[\\/]|[?&]token=|https?:\/\/|@|password|secret\s*:|gh[pousr]_)/i.test(notes))
-const payload=JSON.stringify({format:1,release,notes,items})
+// R10–R19 construct "download/R<rev>" themselves. Keep their first upgrade fixed.
+const legacy=release===20 ? items : last.legacyItems
+assert.equal(legacy.app.rev,20)
+const payload=JSON.stringify({format:1,release,tag,notes,items:legacy,components:items})
 const signed = sign(payload)
 assert.equal(verify(signed).release,release)
 fs.writeFileSync(path.join(output,'manifest.json'),signed,{flag:'wx'})
@@ -102,4 +113,4 @@ for (const name of fs.readdirSync(stage,{recursive:true,withFileTypes:true}).fil
     /^(?:licenses\/|rules\/|tools\/node_modules\/yaml\/|tools\/node\.exe$|geoip\.metadb$|geosite\.dat$)/.test(relative),relative)
 }
 fs.writeFileSync(path.join(path.dirname(stage),'patch.txt'),patch.join('\n'))
-console.log('R'+release+' verified components: '+changed.join(', '))
+console.log(tag+' verified components: '+changed.join(', '))

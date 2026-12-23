@@ -32,13 +32,18 @@ const offline = `
     const bytes=fs.readFileSync(file)
     return name.endsWith('.txt') && fs.existsSync('private/changed') ? Buffer.concat([bytes, Buffer.from('# changed')]) : bytes
   }
+  let serial=1
   require('node:https').get = (url, options, reply) => {
+    if(options.headers['Cache-Control']!=='no-cache') throw Error('missing revalidation')
     const name = require('node:path').basename(url.pathname)
     let data=read(name)
     if(name==='manifest.json') {
       const payload=routes.manifest(Object.fromEntries(routes.ruleFiles.map(n=>[n,read(n)])))
       const signature=crypto.sign(null,Buffer.from(payload),privateKey).toString('base64')
-      data=Buffer.from(JSON.stringify({payload,signature}))
+      const mode=fs.existsSync('private/replay') && fs.readFileSync('private/replay','utf8')
+      const rev=mode==='older'?1:mode==='conflict'?serial:++serial
+      const sequenceSignature=crypto.sign(null,updates.ruleSequence(rev,payload),privateKey).toString('base64')
+      data=Buffer.from(JSON.stringify(mode==='unsigned'?{payload,signature}:{payload,signature,rev,sequenceSignature}))
     }
     if(fs.existsSync('private/tamper') && fs.readFileSync('private/tamper','utf8')===name)
       data=Buffer.concat([data||Buffer.alloc(0),Buffer.from('# modified')])
@@ -90,7 +95,8 @@ async function request(pathname, tokenValue, checkId) {
     assert(!initialConfig['proxy-groups'].some(g=>g.proxies.includes('DIRECT')))
     const early=path.join(privateDir,'early')
     fs.writeFileSync(early,'')
-    const failure=await request('/api/config',token,{content:'proxies: []\n#'+'x'.repeat(2*1024*1024)})
+    const {revision}=(await request('/api/config',token)).body
+    const failure=await request('/api/config',token,{revision,content:'mixed-port: 17901\nproxies: []\n#'+'x'.repeat(2*1024*1024)})
     assert.match(failure.body.error,/validator failed early/)
     fs.unlinkSync(early)
     fs.writeFileSync(file, JSON.stringify({proxies:[{name:'ISP',type:'socks5',server:'example.com',port:8080,username:'private-user',password:'private-pass'}]}))
@@ -111,6 +117,14 @@ async function request(pathname, tokenValue, checkId) {
     const same = await request('/api/rules/check', token)
     assert.deepEqual(same.body, {changed:[],skipped:['ISP'],updateAvailable:false})
     fs.writeFileSync(path.join(privateDir, 'changed'), '')
+    const replay=path.join(privateDir,'replay')
+    for(const mode of ['older','conflict','unsigned']){
+      fs.writeFileSync(replay,mode)
+      const denied=await request('/api/rules/check',token)
+      assert.equal(denied.status,400)
+      assert.match(denied.body.error,mode==='unsigned'?/签名/:/版本/)
+    }
+    fs.unlinkSync(replay)
     const changed = await request('/api/rules/check', token)
     assert.equal(changed.body.changed.length, 3)
     assert.ok(changed.body.updateAvailable && changed.body.checkId)

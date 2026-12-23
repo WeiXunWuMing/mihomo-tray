@@ -33,17 +33,32 @@ function verifySigned(bytes, key = publicKey) {
   check(typeof payload === 'string' && crypto.verify(null, Buffer.from(payload), key, Buffer.from(signature, 'base64')), '版本签名验证失败')
   return payload
 }
+function ruleSequence(rev, payload) {
+  return Buffer.from('mihomo-rules-v2\n'+rev+'\n'+payload)
+}
 function verifyRules(bytes, remote, key = publicKey) {
-  let payload
-  try { payload = verifySigned(bytes, key) }
+  let payload,rev
+  try {
+    payload = verifySigned(bytes, key)
+    const data=JSON.parse(bytes)
+    rev=data.rev
+    check(Number.isSafeInteger(rev) && rev>0 &&
+      crypto.verify(null,ruleSequence(rev,payload),key,Buffer.from(data.sequenceSignature,'base64')))
+  }
   catch { throw new Error('规则清单签名验证失败，未应用更新') }
-  check(payload===require('./routes.cjs').manifest(remote),'规则与签名清单不一致，未应用更新，请稍后重试')
+  if (remote) check(payload===require('./routes.cjs').manifest(remote),'规则与签名清单不一致，未应用更新，请稍后重试')
+  return {rev,digest:hash(payload)}
 }
 function verify(bytes, key = publicKey) {
   const data = JSON.parse(verifySigned(bytes, key))
   check(data.format === 1 && Number.isSafeInteger(data.release) && data.release >= 10 && typeof data.notes === 'string')
+  if (data.components) {
+    data.legacyItems=data.items
+    data.items=data.components
+  }
   for (const kind of Object.values(channels).flat()) {
     const item = data.items[kind]
+    if(item.tag!==undefined) check(/^v\d+\.\d+\.\d+$/.test(item.tag))
     check(Number.isSafeInteger(item.rev) && item.rev >= 10 && item.rev <= data.release &&
       /^[a-f0-9]{64}$/.test(item.sha) && Number.isSafeInteger(item.size) && item.size > 0 && item.size <= 64*1024*1024 &&
       typeof item.version === 'string' && item.version.length <= 60)
@@ -129,7 +144,7 @@ async function prepare(channel, id, port) {
   if (current.available[channel].includes('mihomo')) files.set('tools/core-receipt.json',latest.bytes)
   for (const k of current.available[channel]) {
     const item = current.remote[k]
-    const bytes = await download('download/R'+item.rev+'/'+k+'.gz', item.size, port)
+    const bytes = await download('download/'+(item.tag || 'R'+item.rev)+'/'+k+'.gz', item.size, port)
     for (const [name, b] of unpack(k, bytes, item)) files.set(name, b)
     current.local[k] = item
   }
@@ -233,10 +248,11 @@ if (require.main === module) {
   const marker = path.join(root,'private','migrated-r10')
   const expected = verify(read('tools/core-receipt.json')).items.mihomo.coreHash
   check(hash(read('mihomo.exe')) === expected, '内核校验失败')
+  if (process.argv[2]==='verify') console.log('Mihomo 内核与发布签名中的摘要一致')
   if (process.argv[2] === 'migrate' && !fs.existsSync(marker)) {
     migration(root, files)
     const work = files.size ? install(files, () => {}) : Promise.resolve()
     work.then(() => atomic(marker,'10')).catch(() => { process.exitCode = 1 })
   }
 }
-module.exports = { appFiles, allowed, hash, verify, verifyRules, changes, unpack, inspect, status, prepare, migrate, install }
+module.exports = { appFiles, allowed, hash, verify, ruleSequence, verifyRules, changes, unpack, inspect, status, prepare, migrate, install }

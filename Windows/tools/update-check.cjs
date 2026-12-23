@@ -19,6 +19,15 @@ assert.throws(()=>u.verify(JSON.stringify({...envelope,payload:payload+' '}),pub
 assert.deepEqual(u.changes(data,current,'software'),['app'])
 assert.deepEqual(u.changes(data,current,'core'),[])
 assert.deepEqual(u.changes({items:current},data.items,'software'),[])
+const legacy=JSON.parse(payload)
+const signedComponents=tag=>{
+  const components={...legacy.items,app:{...legacy.items.app,tag}}
+  const payload=JSON.stringify({...legacy,items:current,components})
+  return u.verify(JSON.stringify({payload,signature:crypto.sign(null,Buffer.from(payload),privateKey).toString('base64')}),publicKey)
+}
+assert.equal(signedComponents('v0.1.1').items.app.tag,'v0.1.1')
+assert.deepEqual(signedComponents('v0.1.1').legacyItems,current)
+assert.throws(()=>signedComponents('../latest'))
 for(const name of ['private/config.yaml','../outside','zashboard/dist/../file.js','tools/versions.json','zashboard/dist/mihomo-control.js','zashboard/dist/dir\\file.js']) {
   const bytes=gzipSync(JSON.stringify({[name]:'eA=='}))
   assert.throws(()=>u.unpack('zashboard',bytes,{sha:u.hash(bytes),size:bytes.length}))

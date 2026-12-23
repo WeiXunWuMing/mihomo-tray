@@ -9,11 +9,12 @@ const root = path.dirname(__dirname)
 const privateFile = path.join(root, 'private', 'config.yaml')
 const defaultOutput = path.join(root, 'reports', 'traffic-stats.json')
 const maxConnections = 10000
+const maxLabels = 32
 
 function normalizeHost(value) {
   if (typeof value !== 'string') return null
   const host = value.trim().toLowerCase().replace(/\.$/, '')
-  if (!host || host.length > 253 || net.isIP(host) || /[\x00-\x20/\\?#@]/.test(host)) return null
+  if (!host || host.length > 253 || net.isIP(host) || /\b(?:\d{1,3}\.){3}\d{1,3}\b|[\x00-\x20/\\?#@]/.test(host)) return null
   if (!/^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(host) || host.includes('..')) return null
   return host
 }
@@ -29,16 +30,60 @@ function connectionKey(connection, host) {
   return [host, metadata.destinationPort, metadata.sourcePort, connection?.start].join('|')
 }
 
-function routeLabel(connection) {
-  const chains = Array.isArray(connection?.chains) ? connection.chains.filter(value => typeof value === 'string').map(value => value.trim()).filter(Boolean) : []
-  return (chains.length ? chains.join(' -> ') : 'unidentified').slice(0, 300)
+function nodeLabel(value) {
+  if(typeof value!=='string' || !/^[\p{Script=Han}\p{Regional_Indicator}\w ×·|()（）-]{1,48}$/u.test(value) ||
+    /token|key|pass|secret|uuid|订阅|密码|[a-z\d_-]{20}|\d{7}/i.test(value)) return '已隐藏'
+  return value
 }
 
 function ruleLabel(connection) {
-  const rule = typeof connection?.rule === 'string' ? connection.rule.trim() : ''
-  const payload = typeof connection?.rulePayload === 'string' ? connection.rulePayload.trim() : ''
-  if (rule && payload) return `${rule}:${payload}`
-  return rule || payload || 'UNMATCHED'
+  const rule=connection?.rule?.toUpperCase?.().replaceAll('-','')
+  if (isUnmatched(connection)) return 'UNMATCHED'
+  return /^(DOMAIN(SUFFIX|KEYWORD|REGEX|WILDCARD)?|RULESET|GEOIP|GEOSITE|IPCIDR6?|IPASN|PROCESS(NAME|PATH)|DSTPORT|NETWORK|AND|OR|NOT)$/.test(rule) ? rule : 'OTHER'
+}
+
+// dialer-proxy creates a separate Inner record. There is no shared connection ID.
+function observeFronts(connections,proxies) {
+  const fronts=new Map()
+  for(const exit of ['ISP','住宅']) {
+    const p=proxies.get(exit)
+    const group=p?.['dialer-proxy']
+    if(!group || !p.server || !p.port) continue
+    for(const row of connections) {
+      const m=row?.metadata
+      if(m?.type!=='Inner' || m.network!=='tcp' || Number(m.destinationPort)!==Number(p.port) ||
+        String(m.host||m.destinationIP).toLowerCase()!==String(p.server).toLowerCase() ||
+        !Array.isArray(row.chains) || !row.chains.includes(group)) continue
+      const leaf=row.chains[0]
+      const node=proxies.get(leaf)
+      const valid=node && !node['dialer-proxy'] && !row.chains.some(n=>['DIRECT','REJECT','PASS','COMPATIBLE'].includes(n))
+      const prior=fronts.get(exit)
+      if(!valid || (fronts.has(exit) && prior?.leaf!==leaf)) fronts.set(exit,null)
+      else fronts.set(exit,{leaf,start:Math.max(prior?.start ?? 0,Date.parse(row.start))})
+    }
+  }
+  return fronts
+}
+
+function classify(connection,proxies,fronts,prior) {
+  const leaf=Array.isArray(connection.chains) ? connection.chains[0] : null
+  if(leaf==='DIRECT') return {kind:'直连',exit:'DIRECT'}
+  if(leaf==='REJECT' || leaf==='REJECT-DROP') return {kind:'拒绝',exit:'REJECT'}
+  if(leaf==='ISP' || leaf==='住宅') {
+    if(prior?.exit===leaf) return prior
+    const front=fronts.get(leaf)
+    const age=Date.parse(connection.start)-front?.start
+    if(age>=0 && age<=30000 && connection.metadata.network==='tcp')
+      return {kind:'二跳（推断）',vpn:nodeLabel(front.leaf),exit:leaf}
+    return {kind:'前置未核实',exit:leaf}
+  }
+  const node=proxies.get(leaf)
+  if(node && !node['dialer-proxy']) return {kind:'VPN 单跳',vpn:nodeLabel(leaf)}
+  return {kind:'未核实'}
+}
+
+function bucket(map,key) {
+  return map.has(key) || map.size<maxLabels-1 ? key : '其他'
 }
 
 function isUnmatched(connection) {
@@ -47,7 +92,8 @@ function isUnmatched(connection) {
 }
 
 class TrafficLedger {
-  constructor() {
+  constructor(proxies=[]) {
+    this.proxies=new Map(proxies.map(({name,server,port,'dialer-proxy':group})=>[name,{server,port,'dialer-proxy':group}]))
     this.startedAt = new Date().toISOString()
     this.updatedAt = this.startedAt
     this.samples = 0
@@ -62,9 +108,11 @@ class TrafficLedger {
     this.samples++
     this.updatedAt = new Date().toISOString()
     const active = new Map()
+    const fronts=observeFronts(connections,this.proxies)
     let changed = this.samples===1
     for (const connection of connections) {
       const metadata = connection?.metadata || {}
+      if(metadata.type==='Inner') continue
       const host = normalizeHost(metadata.host) || normalizeHost(metadata.sniffHost)
       if (!host) continue
       const key = connectionKey(connection, host)
@@ -81,17 +129,21 @@ class TrafficLedger {
       record.download += deltaDownload
       record.upload += deltaUpload
       record.lastSeen = this.updatedAt
-      const label = ruleLabel(connection)
-      const route = routeLabel(connection)
+      const label = bucket(record.rules,ruleLabel(connection))
+      const path=classify(connection,this.proxies,fronts,previous?.path)
+      const route=[path.vpn,path.exit].filter(Boolean).join(' → ') || path.kind
+      const routeKey=bucket(record.routes,path.kind+'|'+route)
       record.rules.set(label, (record.rules.get(label) || 0) + 1)
-      const routeRecord = record.routes.get(route) || { route, connections: 0, download: 0, upload: 0 }
+      const routeRecord = record.routes.get(routeKey) || {
+        ...(routeKey==='其他'?{route:'其他',kind:'其他'}:{route,...path}), connections: 0, download: 0, upload: 0
+      }
       const routes = previous?.routes || new Set()
-      if (!routes.has(route)) { routeRecord.connections++; routes.add(route) }
-      if (!previous || deltaDownload || deltaUpload || previous.route!==route || previous.label!==label) changed=true
-      active.set(key, {host, download, upload, routes, route, label})
+      if (!routes.has(routeKey)) { routeRecord.connections++; routes.add(routeKey) }
+      if (!previous || deltaDownload || deltaUpload || previous.routeKey!==routeKey || previous.label!==label) changed=true
+      active.set(key, {host, download, upload, routes, routeKey, label, path})
       routeRecord.download += deltaDownload
       routeRecord.upload += deltaUpload
-      record.routes.set(route, routeRecord)
+      record.routes.set(routeKey, routeRecord)
       if (!previous) {
         record.connections++
         if (isUnmatched(connection)) record.unmatchedConnections++
@@ -123,7 +175,7 @@ class TrafficLedger {
       lastSeen: record.lastSeen
     })).sort((a, b) => b.total - a.total || b.connections - a.connections || a.host.localeCompare(b.host))
     return {
-      version: 2,
+      version: 3,
       startedAt: this.startedAt,
       updatedAt: this.updatedAt,
       samples: this.samples,
@@ -132,6 +184,26 @@ class TrafficLedger {
       unmatched: domains.filter(domain => domain.unmatchedConnections > 0)
     }
   }
+}
+
+// Legacy reports may contain whole URLs, credentials and IP rule payloads.
+function panelReport(report) {
+  const domains=[]
+  for(const item of report.domains || []) {
+    const host=normalizeHost(item.host)
+    if(!host) continue
+    const routes=[]
+    if(report.version===3) for(const r of (item.routes||[]).slice(0,maxLabels)) {
+      const kind=['二跳（推断）','前置未核实','VPN 单跳','直连','拒绝','其他'].includes(r.kind)?r.kind:'未核实'
+      const exit=['ISP','住宅','DIRECT','REJECT'].includes(r.exit)?r.exit:undefined
+      routes.push({kind,exit,vpn:r.vpn?nodeLabel(r.vpn):undefined,connections:numberValue(r.connections),
+        download:numberValue(r.download),upload:numberValue(r.upload)})
+    }
+    domains.push({host,routes,total:numberValue(item.total),connections:numberValue(item.connections),
+      unmatchedConnections:numberValue(item.unmatchedConnections)})
+  }
+  return {domains, samples:numberValue(report.samples), evicted:numberValue(report.evicted),
+    legacy:report.version!==3, unmatched:domains.filter(d=>d.unmatchedConnections).map(d=>d.host)}
 }
 
 function parseArgs(argv) {
@@ -198,7 +270,9 @@ async function main() {
   if (!secret || /[\r\n]/.test(secret)) throw new Error('未找到控制器密钥。请先导入配置，或在当前 PowerShell 会话设置 MIHOMO_SECRET')
   const base = controllerUrl(args.controller)
   const output = args.output ? path.resolve(args.output) : defaultOutput
-  const ledger = new TrafficLedger()
+  const config=fs.existsSync(privateFile) && !args.controller && !process.env.MIHOMO_CONTROLLER ?
+    require('yaml').parse(fs.readFileSync(privateFile,'utf8'),{logLevel:'silent'}) : null
+  const ledger = new TrafficLedger(config?.proxies)
   const end = args.once ? Date.now() : (args.duration === 0 ? Infinity : Date.now() + args.duration * 1000)
   let failures = 0
   let pending = false
@@ -230,4 +304,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1
 })
 
-module.exports = { TrafficLedger, normalizeHost, isUnmatched, ruleLabel, routeLabel, parseArgs, readSecret }
+module.exports = { TrafficLedger, normalizeHost, isUnmatched, ruleLabel, parseArgs, readSecret, panelReport }

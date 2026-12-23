@@ -14,8 +14,15 @@ function fixture() {
   const assert=require('node:assert/strict'), fs=require('node:fs'), cp=require('node:child_process')
   const https=require('node:https'), http=require('node:http'), {Readable}=require('node:stream')
   const registry = {}
+  const realSync=cp.spawnSync
   cp.spawnSync=(cmd,args)=>{
     assert(require('node:path').isAbsolute(cmd))
+    if(cmd.endsWith('netstat.exe')) {
+      const r=realSync(cmd,args,{windowsHide:true,encoding:'utf8',maxBuffer:8*1024*1024})
+      r.stdout=r.stdout.split('\n').filter(row=>!row.includes(':19091 ')).join('\n')
+        .replaceAll(':'+process.env.TEST_CONTROLLER+' ',':19091 ')
+      return r
+    }
     cmd=require('node:path').basename(cmd)
     if (cmd==='powershell.exe') {assert.match(args.at(-1),/InternetSetOption/);return {status:0}}
     assert.equal(cmd,'reg.exe')
@@ -112,7 +119,7 @@ async function test(){
   Object.assign(c,{'external-controller':'127.0.0.1:'+api,secret:key,'mixed-port':mixed,proxies:[],hosts:{'custom.example.org':'192.0.2.88'}})
   const {importNodes,setExit}=require('./import.cjs')
   importNodes(JSON.stringify({proxies:[{name:'A客户端',type:'anytls',server:'192.0.2.7',password:'fixture-node',port:443}]}),c,true)
-  c.hosts['custom.example.org']='192.0.2.88'
+  assert.equal(c.hosts['custom.example.org'],'192.0.2.88')
   setExit(c,{name:'ISP',type:'socks5',server:'192.0.2.9',port:12345})
   fs.mkdirSync('private')
   fs.writeFileSync(configFile,'# local comment\n'+yaml.stringify(c).replace('secret: '+key,'secret: "'+key+'"'))
@@ -136,7 +143,14 @@ async function test(){
   try {
     for(let i=0;i<60 && !fs.existsSync('private/control.token');i++) await wait(100)
     await wait(100)
+    const socket=require('node:net').createServer()
+    await new Promise(resolve=>socket.listen(mixed,'127.0.0.1',resolve))
+    try {
+      assert.match((await request('engine',{enabled:true},false)).error,/占用/)
+      assert.equal((await request('state')).windowsProxyOwned,false)
+    } finally { socket.close() }
     await request('engine',{enabled:true})
+    assert.equal((await request('state')).windowsProxyOwned,true)
     assert.equal((await request('state')).subscriptionUpdate.enabled,false)
     const old=read(configFile)
     await sub('enable',credentials,false)

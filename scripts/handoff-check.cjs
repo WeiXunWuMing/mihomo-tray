@@ -16,12 +16,19 @@ function fixture() {
   cp.spawnSync = (cmd,args) => {
     assert(path.isAbsolute(cmd))
     cmd=path.basename(cmd)
+    if (cmd==='netstat.exe') {
+      const external=fs.existsSync('private/external')
+      const id=external ? 1234 : engine?.exitCode===null && !engine.killed && engine.pid
+      return {status:0,stdout:id ? [19091,32100].map(n=>' TCP   127.0.0.1:'+n+'  0.0.0.0:0   LISTENING    '+
+        (n===32100 && fs.existsSync('private/foreign-port') ? id+1 : id)).join('\r\n') : ''}
+    }
     const fault='private/fail'
     const op=cmd==='powershell.exe'?'notify':args[0]==='query'?'query':args[0]+':'+args[3]
     const error=fs.existsSync(fault) && fs.readFileSync(fault,'utf8')
     if (error===op) return {status:1,stderr:'simulated failure'}
     if (error==='ignore:'+op) return {status:0}
     if (cmd === 'powershell.exe') {
+      if(args.at(-1).includes('EXPECTED_CORE')) return {status:0}
       assert.match(args.at(-1),/InternetSetOption/)
       fs.appendFileSync('private/notifications','1')
       return {status:0}
@@ -64,6 +71,7 @@ function fixture() {
   }
   global.fetch = async (url,opts) => {
     assert.equal(opts.headers.Authorization,'Bearer fake')
+    if(url.endsWith('/configs')) return {ok:true,json:async()=>({'mixed-port':fs.existsSync('private/missing-port')?0:32100})}
     if (fs.existsSync('private/external')) return {ok:true}
     return {ok:!!engine && !engine.killed && engine.exitCode===null && !fs.existsSync('private/unready')}
   }
@@ -125,6 +133,9 @@ async function main(){
     assert.equal(fs.readFileSync('private/notifications','utf8'),'1')
     const {updates}=await api('update/check')
     assert.deepEqual(updates.available.software,['app'])
+    const manual=process.env.TEST_PROXY
+    const replacement={ProxyEnable:1,ProxyServer:'127.0.0.1:19997',ProxyOverride:'external.test'}
+    if (manual) fs.writeFileSync(regFile,JSON.stringify(manual==='off'?{...registry(),ProxyEnable:0}:replacement))
     await api('update/install',{channel:'software',id:updates.id,confirm:true},202)
     for(let i=0;i<100;i++) {
       await delay(150)
@@ -143,6 +154,16 @@ async function main(){
         assert.throws(()=>process.kill(pid,0),{code:'ESRCH'},'orphaned engine after timeout')
       }
       assert.equal(fs.readFileSync('private/config.yaml','utf8'),config)
+      if(manual) {
+        await delay(1500)
+        await api('engine',{enabled:true})
+        if(manual==='off') assert.equal(registry().ProxyEnable,0)
+        else assert.deepEqual(registry(),replacement)
+        assert(!(await api('engine',{enabled:false})).state.engineRunning)
+        assert.equal(fs.readFileSync('private/notifications','utf8'),manual==='off'?'11':'1')
+        console.log('PASS: kept proxy choice '+manual+' through '+(same?'rollback':'upgrade'))
+        return
+      }
       const stopped=await api('engine',{enabled:false})
       assert.equal(stopped.state.engineRunning,false)
       assert.equal(stopped.state.windowsProxyEnabled,!same)
@@ -176,6 +197,14 @@ async function main(){
   }
 }
 async function checkLifecycle(api,registry,prior) {
+  for(const flag of ['foreign-port','missing-port']) {
+    fs.writeFileSync('private/'+flag,'')
+    const result=await api('engine',{enabled:true},400)
+    assert.match(result.error,/端口/)
+    assert.equal((await api('state')).engineRunning,false)
+    assert.deepEqual(registry(),prior)
+    fs.unlinkSync('private/'+flag)
+  }
   fs.writeFileSync('private/unready','')
   const failed=await api('engine',{enabled:true},400)
   assert.match(failed.error,/启动超时/)

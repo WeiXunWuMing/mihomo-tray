@@ -10,7 +10,7 @@ const crypto = require('node:crypto')
 const { spawn, spawnSync } = require('node:child_process')
 const yaml = require('yaml')
 const routes = require('./routes.cjs')
-const { readSecret } = require('./stats.cjs')
+const { readSecret, panelReport } = require('./stats.cjs')
 
 const updates = require('./updates.cjs')
 // A manual overlay may replace versions.json while this process is still serving the old code.
@@ -134,17 +134,19 @@ function replaceConfig(content) {
   } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp) }
 }
 
-async function writeConfig(content, expected) {
+async function writeConfig(content, expected, ruleChange = false) {
   if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > maxBody) throw new Error('配置内容超过 4 MiB')
   await requireStopped()
   const doc = yaml.parseDocument(content,{logLevel:'silent'})
   if (doc.errors.length || !yaml.isMap(doc.contents)) throw new Error('无法读取配置文件，请检查 YAML 格式')
-  if (doc.has('mixed-port')) checkPort(Number(doc.get('mixed-port')))
+  checkPort(Number(doc.get('mixed-port')))
   const result = await run(mihomo, ['-t', '-d', root, '-f', '-'], content, 20000)
-  if (result.code !== 0) throw new Error(expected ? '分流规则校验失败，已保留原配置' : `内核校验失败：${(result.stderr || result.stdout).trim().slice(-500)}`)
-  if (expected && fs.readFileSync(configFile, 'utf8') !== expected) throw new Error('本地配置已更改，请重新检查')
+  if (result.code !== 0) throw new Error(ruleChange ? '分流规则校验失败，已保留原配置' : `内核校验失败：${(result.stderr || result.stdout).trim().slice(-500)}`)
+  if (configText() !== expected) throw new Error('配置已被修改，请重新读取后再编辑')
   replaceConfig(content)
+  return updates.hash(content)
 }
+function configText() { return fs.existsSync(configFile) ? fs.readFileSync(configFile,'utf8') : '' }
 
 async function protectSource(value, decrypt=false) {
   const input = decrypt ? value : Buffer.from(JSON.stringify(value)).toString('base64')
@@ -296,7 +298,7 @@ function readNetwork() {
   const c = yaml.parse(fs.readFileSync(configFile, 'utf8')) || {}
   const port = Number(c['mixed-port'])
   return {
-    port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 17901,
+    port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null,
     allowLan: c['allow-lan'] === true,
     bindAddress: c['bind-address'] || '127.0.0.1',
     tun: c.tun?.enable === true,
@@ -333,16 +335,16 @@ async function saveNetwork(value) {
   const original = fs.readFileSync(configFile, 'utf8')
   const doc = yaml.parseDocument(original,{logLevel:'silent'})
   if (doc.errors.length || !yaml.isMap(doc.contents)) throw new Error('无法读取配置文件，请检查 YAML 格式')
-  const mixed = Number(value?.port === undefined ? doc.get('mixed-port') ?? 17901 : value.port)
-  checkPort(mixed)
-  const allowLan = value?.allowLan === true
-  const tun = value?.tun === true
-  doc.set('mixed-port',mixed)
-  doc.set('allow-lan',allowLan)
-  doc.set('bind-address',allowLan ? '0.0.0.0' : '127.0.0.1')
-  if (doc.get('tun') == null) doc.set('tun',doc.createNode({}))
-  for (const key of ['enable','auto-route','auto-detect-interface']) doc.setIn(['tun',key],tun)
-  if (tun && !doc.getIn(['tun','stack'])) doc.setIn(['tun','stack'],'mixed')
+  if (value.port !== undefined) doc.set('mixed-port',Number(value.port))
+  if (typeof value.allowLan==='boolean' && value.allowLan !== (doc.get('allow-lan')===true)) {
+    doc.set('allow-lan',value.allowLan)
+    doc.set('bind-address',value.allowLan ? '0.0.0.0' : '127.0.0.1')
+  }
+  if (typeof value.tun==='boolean' && value.tun !== (doc.getIn(['tun','enable'])===true)) {
+    if (doc.get('tun') == null) doc.set('tun',doc.createNode({}))
+    for (const key of ['enable','auto-route','auto-detect-interface']) doc.setIn(['tun',key],value.tun)
+    if (value.tun && !doc.getIn(['tun','stack'])) doc.setIn(['tun','stack'],'mixed')
+  }
   await writeConfig(doc.toString({lineWidth:0}),original)
   return readNetwork()
 }
@@ -351,7 +353,7 @@ function fetchRule(name, agent) {
   return new Promise((resolve, reject) => {
     const u = new URL(ruleBase + name)
     if (u.protocol !== 'https:' || u.hostname !== 'raw.githubusercontent.com') return reject(new Error('规则地址不受信任'))
-    const headers = { Accept: 'text/plain', 'User-Agent': 'mihomo-tray-rules' }
+    const headers = { Accept: 'text/plain', 'User-Agent': 'mihomo-tray-rules', 'Cache-Control':'no-cache' }
     const req = https.get(u, { agent, rejectUnauthorized: true, headers, signal: AbortSignal.timeout(15000) }, response => {
       if (response.statusCode === 404 && ['residential.yaml', 'ai.yaml'].includes(name)) { response.resume(); resolve(null); return }
       if (response.statusCode !== 200) { response.resume(); reject(new Error(`GitHub ${name} 返回 HTTP ${response.statusCode}`)); return }
@@ -374,7 +376,10 @@ async function checkRules() {
   try {
     await Promise.all(['manifest.json', ...routes.ruleFiles].map(async name => { remote[name] = await fetchRule(name, agent) }))
   } finally { agent.destroy() }
-  updates.verifyRules(remote['manifest.json'],remote)
+  const version=updates.verifyRules(remote['manifest.json'],remote)
+  const settings=loadSettings(), known=settings.ruleVersion
+  if (known && (version.rev<known.rev || (version.rev===known.rev && version.digest!==known.digest)))
+    throw new Error('规则清单版本过旧或同一版本内容冲突，已保留当前规则')
   const changes = []
   for (const name of routes.downloads) {
     const bytes = remote[name]
@@ -386,6 +391,7 @@ async function checkRules() {
     }
   }
   const plan = routes.mergeRoutes(current, remote)
+  if(!known || version.rev>known.rev) saveSettings({...settings,ruleVersion:version})
   const changed = [...changes.map(item => item.name), ...plan.changed]
   // Bind the update to this config without caching its credentials.
   const hash = crypto.createHash('sha256').update(current).digest('hex')
@@ -412,7 +418,7 @@ async function updateRules(checkId) {
       const temp = `${target}.${process.pid}.tmp`
       fs.writeFileSync(temp, bytes, { flag: 'w' }); fs.renameSync(temp, target)
     }
-    if (plan.changed.length) await writeConfig(plan.content, current)
+    if (plan.changed.length) await writeConfig(plan.content, current, true)
     else {
       const result = await run(mihomo, ['-t', '-d', root, '-f', configFile], '', 20000)
       if (result.code !== 0) throw new Error('下载规则校验失败，已恢复原文件')
@@ -502,10 +508,11 @@ function refreshProxy(settings) {
   saveSettings(settings)
 }
 
-function setSystemProxy(enabled, settings = loadSettings()) {
+function setSystemProxy(enabled, settings = loadSettings(), verifiedPort) {
   if (!enabled && !settings.proxyBackup && !settings.systemProxyEnabled) return
   if (enabled && settings.proxyBackup && !settings.systemProxyEnabled) setSystemProxy(false,settings)
-  const own = (!enabled && settings.appliedProxy) || '127.0.0.1:'+readNetwork().port
+  if (enabled) checkPort(verifiedPort)
+  const own = settings.appliedProxy && !enabled ? settings.appliedProxy : '127.0.0.1:'+(verifiedPort ?? readNetwork().port)
   const current = readProxy()
   if (enabled) {
     // Persist the original settings before writing, but only claim a verified takeover.
@@ -553,18 +560,55 @@ function setAutostart(enabled, settings) {
   settings.autostart = enabled
 }
 
-async function startEngine() {
+function tcpListeners() {
+  const result=spawnSync(path.join(system32,'netstat.exe'),['-ano'],{windowsHide:true,encoding:'utf8',timeout:5000,maxBuffer:8*1024*1024})
+  if(result.status!==0) throw new Error('无法核实本机监听端口，未接管系统代理')
+  const rows=[]
+  for(const line of result.stdout.split('\n')) {
+    const m=line.match(/^\s*TCP\s+(\S+):(\d+)\s+\S+:0\s+\S+\s+(\d+)\s*$/)
+    if(m) rows.push({host:m[1],port:Number(m[2]),pid:Number(m[3])})
+  }
+  return rows
+}
+
+// Mihomo may answer /version even when the mixed listener failed to bind.
+async function verifyListener(mixed,child) {
+  checkPort(mixed)
+  const res=await fetch('http://127.0.0.1:19091/configs',{
+    headers:{Authorization:'Bearer '+readSecret()},signal:AbortSignal.timeout(2500),redirect:'error'
+  })
+  if(!res.ok || (await res.json())['mixed-port']!==mixed)
+    throw new Error('内核未启用配置的代理端口 '+mixed+'，请检查端口占用')
+  const rows=tcpListeners()
+  const owners=n=>rows.filter(r=>r.port===n && ['0.0.0.0','127.0.0.1','[::]'].includes(r.host)).map(r=>r.pid)
+  const pid=child?.pid ?? owners(19091)[0]
+  if(!pid || ![19091,mixed].every(n=>owners(n).includes(pid) && owners(n).every(p=>p===pid)))
+    throw new Error('本机代理端口与控制器未由同一内核监听，请检查端口和监听地址')
+  if(!child) {
+    const result=spawnSync(powershell,['-NoProfile','-NonInteractive','-Command',
+      'if ((Get-Process -Id '+pid+').Path -ne $env:EXPECTED_CORE) {exit 1}'],
+      {env:{...process.env,EXPECTED_CORE:mihomo},windowsHide:true,timeout:5000})
+    if(result.status!==0) throw new Error('无法确认外部内核来自本目录，未接管系统代理')
+  }
+  if(child!==engine || child?.killed || mixed!==readNetwork().port) throw new Error('代理状态已变化，请重新启动')
+}
+
+async function startEngine(takeProxy=true) {
   if (!fs.existsSync(configFile)) throw new Error('请先导入订阅')
-  checkPort(readNetwork().port)
+  const mixed=readNetwork().port
+  checkPort(mixed)
   if (!readSecret()) throw new Error('未找到有效的控制器密钥，请检查配置文件')
   if (await controllerAlive()) {
     const settings = loadSettings()
     // Reopening the dashboard must respect a manual switch-off or another proxy taking over.
-    if (!settings.systemProxyEnabled) setSystemProxy(true, settings)
+    await verifyListener(mixed,engine)
+    if (!engine && takeProxy && !settings.systemProxyEnabled) setSystemProxy(true, settings,mixed)
     if (settings.statsEnabled) startStats()
     return false
   }
   if (engine) throw new Error('内核进程仍在运行，控制器未响应，请先停止代理服务再重试')
+  const occupied=tcpListeners().find(r=>r.port===mixed || r.port===19091)
+  if(occupied) throw new Error('端口 '+occupied.port+' 已被占用，未启动代理')
   engine = spawn(mihomo, ['-d', root, '-f', configFile], { cwd: root, windowsHide: true, stdio: 'ignore' })
   const child = engine
   child.once('error', () => { if (!child.pid && engine===child) engine = null })
@@ -579,7 +623,10 @@ async function startEngine() {
   for (let i = 0; i < 100 && engine === child && Date.now()<deadline; i++) {
     if (await controllerAlive() && engine === child) {
       const settings = loadSettings()
-      try { setSystemProxy(true, settings) }
+      try {
+        await verifyListener(mixed,child)
+        if (takeProxy) setSystemProxy(true, settings,mixed)
+      }
       catch (error) {
         // Stop only the child started here. Keep the journal if rollback also fails.
         await stopEngine()
@@ -643,10 +690,11 @@ async function pauseOwned() {
   await Promise.all([stats, engine].filter(Boolean).map(stopChild))
   setSystemProxy(false)
 }
-function replaceHelper(wasRunning) {
+function replaceHelper(wasRunning,takeProxy) {
   return new Promise((resolve, reject) => {
     const next = spawn(node, [__filename, wasRunning ? '--resume' : '--idle'], {
-      cwd:root, detached:true, windowsHide:true, stdio:['ignore','ignore','ignore','ipc']
+      cwd:root, detached:true, windowsHide:true, stdio:['ignore','ignore','ignore','ipc'],
+      env:{...process.env,MIHOMO_RESUME_PROXY:takeProxy?'1':'0'}
     })
     let cancelling = false
     let timer = setTimeout(() => {
@@ -675,16 +723,18 @@ function replaceHelper(wasRunning) {
 
 async function applyUpdate(files, wasRunning) {
   clearInterval(proxySyncTimer)
+  let takeProxy=false
   try {
+    if (wasRunning) takeProxy=(await state(true)).windowsProxyOwned
     await pauseOwned()
     await new Promise(done => server.close(done))
-    await updates.install(files, () => replaceHelper(wasRunning))
+    await updates.install(files, () => replaceHelper(wasRunning,takeProxy))
     process.exit(0)
   } catch (e) {
     updateFailed = true
     updateNote = e.message.includes('回滚') ? e.message : '更新未完成，已取消'
     if (!server.listening) server.listen(port, '127.0.0.1')
-    try { if (wasRunning) await startEngine() } catch { updateNote += '，请重新启动代理' }
+    try { if (wasRunning && !engine) await startEngine(takeProxy) } catch { updateNote += '，请重新启动代理' }
     proxySyncTimer = setInterval(syncSystemProxy, 1200)
     updating = false
   }
@@ -723,7 +773,7 @@ async function handle(request, response) {
   if (request.method === 'OPTIONS') { response.writeHead(204, { 'Access-Control-Allow-Origin': 'http://127.0.0.1:19091', 'Access-Control-Allow-Headers': 'Content-Type, X-Mihomo-Control-Token' }); response.end(); return }
   if (request.headers['x-mihomo-control-token'] !== token()) { sendJson(response, 401, { error: '未授权' }); return }
   const url = new URL(request.url, 'http://127.0.0.1')
-  const editingRequest = request.method === 'POST' && url.pathname !== '/api/update/install'
+  const editingRequest = (request.method === 'POST' && url.pathname !== '/api/update/install') || url.pathname==='/api/rules/check'
   if (updating && url.pathname !== '/api/state') return sendJson(response, 409, {error:'更新中，请稍候'})
   if (editingRequest && editing) return sendJson(response, 409, {error:'已有操作进行中，请稍候'})
   if (editingRequest) editing++
@@ -733,8 +783,13 @@ async function handle(request, response) {
       return sendJson(response, 200, await state())
     }
     if (request.method === 'GET' && url.pathname === '/api/state') { sendJson(response, 200, await state()); return }
-    if (request.method === 'GET' && url.pathname === '/api/config') { sendJson(response, 200, { content: fs.existsSync(configFile) ? fs.readFileSync(configFile, 'utf8') : '' }); return }
-    if (request.method === 'GET' && url.pathname === '/api/report') { sendJson(response, 200, fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, 'utf8')) : null); return }
+    if (request.method === 'GET' && url.pathname === '/api/config') {
+      const content=configText()
+      return sendJson(response,200,{content,revision:updates.hash(content)})
+    }
+    if (request.method === 'GET' && url.pathname === '/api/report') {
+      return sendJson(response,200,fs.existsSync(reportFile) ? panelReport(JSON.parse(fs.readFileSync(reportFile,'utf8'))) : null)
+    }
     if (request.method === 'GET' && url.pathname === '/api/network') { sendJson(response, 200, readNetwork()); return }
     if (request.method === 'GET' && url.pathname === '/api/rules/check') { sendJson(response, 200, await checkRules()); return }
     const body = request.method === 'POST' ? JSON.parse(await readBody(request) || '{}') : null
@@ -752,13 +807,15 @@ async function handle(request, response) {
       } catch (e) { updating = false; throw e }
     }
     if (request.method === 'POST' && url.pathname === '/api/config') {
-      await writeConfig(body.content)
+      const original=configText()
+      if (body.revision!==updates.hash(original)) throw new Error('配置已变更，请重新读取配置再保存')
+      const revision=await writeConfig(body.content,original)
       const profile = readProfileState()
       if (profile.refresh && profile.refresh.id!==require(importScript).nodeId(yaml.parse(body.content))) {
         delete profile.refresh
         saveProfileState(profile)
       }
-      return sendJson(response, 200, { ok: true })
+      return sendJson(response, 200, { ok: true, revision })
     }
     if (request.method === 'POST' && url.pathname === '/api/subscription') {
       return sendJson(response, 200, {message:await refreshSubscription(body)})
@@ -808,7 +865,7 @@ server.listen(port, '127.0.0.1', async () => {
       try { await pauseOwned() } finally { process.exit(1) }
     })
     try {
-      if (process.argv[2] === '--resume') await startEngine()
+      if (process.argv[2] === '--resume') await startEngine(process.env.MIHOMO_RESUME_PROXY!=='0')
       if (cancelled) return
       // The parent closes IPC only after accepting readiness. A late ready may still roll back.
       process.once('disconnect', () => {
@@ -840,7 +897,11 @@ async function syncSystemProxy() {
       if (!alive) stopStats()
       else if (settings.statsEnabled && !stats) startStats()
     }
-    if (alive && !settings.systemProxyEnabled) setSystemProxy(true, settings)
+    if (alive && !owner && !settings.systemProxyEnabled) {
+      const mixed=readNetwork().port
+      await verifyListener(mixed,owner)
+      if (!updating && !editing) setSystemProxy(true,loadSettings(),mixed)
+    }
     else if (!alive && !engine && (settings.systemProxyEnabled || settings.proxyBackup)) {
       setSystemProxy(false, settings)
     }

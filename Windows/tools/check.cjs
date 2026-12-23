@@ -157,6 +157,24 @@ async function testPanel() {
   }
   await get('[data-install-software]').onclick()
   assert.equal(pollsAfterClose,0)
+  let resumed=0
+  vm.fetch=async()=>({ok:true,json:async()=>({updates:++resumed===1?{...update,busy:true,auto:false}:result})})
+  get('mihomo-control-entry').onclick()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(resumed,2)
+  assert(!get('[data-update-check]').disabled)
+  assert.match(get('[data-update-status]').textContent,/更新完成/)
+  let copied=''
+  vm.navigator={clipboard:{writeText:async text=>{copied=text}}}
+  get('div').querySelectorAll=()=>[]
+  vm.fetch=async()=>({ok:true,json:async()=>({samples:2,unmatched:[],domains:[{host:'chatgpt.com',total:8,
+    routes:[{kind:'二跳（推断）',vpn:'美国05',exit:'ISP',download:6,upload:2,connections:1,route:'token=private'}]}]})})
+  await get('[data-report]').onclick()
+  assert.match(get('[data-report-table]').innerHTML,/美国05.*ISP.*二跳（推断）/)
+  await get('[data-report-copy]').onclick()
+  assert.match(copied,/chatgpt\.com/)
+  assert.match(copied,/ISP/)
+  assert.doesNotMatch(copied,/美国05|private/)
   vm.fetch=async()=>{throw Error('offline')}
   require('node:vm').runInNewContext(panelExtension,vm)
   get('mihomo-control-entry').onclick()
@@ -213,6 +231,7 @@ async function test() {
   const legacy=structuredClone(fixture)
   for (const g of legacy['proxy-groups']) g.proxies.push('DIRECT')
   const imported=refreshPlan(yaml.stringify(legacy),sub([fake05]),false,{})
+  assert.match(imported.note,/AI 分组|新增/)
   assert(!imported.config['proxy-groups'].some(g=>g.proxies.includes('DIRECT')))
   const custom=structuredClone(fixture)
   custom['proxy-groups'][5].proxies.push('DIRECT')
@@ -246,6 +265,9 @@ async function test() {
   assert.equal(importNodes(sub([fixtureNode,fake05],{'mapping.example.org':'192.0.2.1'}),fixture,true).mapped,1)
   const externalMapped=structuredClone(c); externalMapped.proxies=[]
   assert.equal(importNodes(sub([fixtureNode]),externalMapped,true,{'mapping.example.org':'192.0.2.1'}).mapped,1)
+  externalMapped.hosts['private.example']=['192.0.2.5','192.0.2.7']
+  importNodes(sub([fake05],{'private.example':'192.0.2.1'}),externalMapped)
+  assert.deepEqual(externalMapped.hosts,{'private.example':['192.0.2.5','192.0.2.7']})
   for(const id of [vpn,first,ai,clientGroup.name]) assert.ok(!fixture['proxy-groups'].find(g=>g.name===id).hidden)
   assert.deepEqual(fixture['proxy-groups'][4].proxies,[fixtureNode.name,fake05.name])
   assert.equal(fixture['proxy-groups'][0].proxies[0],clientGroup.name)
@@ -267,12 +289,23 @@ async function test() {
   assert.throws(()=>setExit(ispFirst,{...edit,server:'other.example.com'}))
   assert.throws(()=>setExit(ispFirst,{...edit,name:'住宅'}))
   assert.equal(ispFirst['proxy-groups'][2].proxies[0],'ISP')
+  const groups=ispFirst['proxy-groups']
+  groups[2].proxies=[vpn,'DIRECT','ISP']
+  groups[5].proxies=['DIRECT',ai,vpn]
+  setExit(ispFirst,edit)
+  assert.deepEqual(groups[2].proxies,[vpn,'DIRECT','ISP'])
+  assert.deepEqual(groups[5].proxies,['DIRECT',ai,vpn])
+  setExit(ispFirst,{...land,name:'住宅'})
+  assert.deepEqual(groups[5].proxies,['DIRECT',ai,vpn,'住宅'])
+  setExit(ispFirst,{name:'住宅',type:'remove'})
+  assert.deepEqual(groups[2].proxies,[vpn,'DIRECT','ISP'])
+  assert.deepEqual(groups[5].proxies,['DIRECT',ai,vpn])
   setExit(fixture,{name:'住宅',type:'remove'})
   assert.equal(fixture['proxy-groups'][2].proxies[0],'ISP')
   assert.ok(!fixture['proxy-groups'].some(g=>g.proxies.includes('住宅')))
   const seen = [], vpnMock = http.createServer()
   const localSteam = net.createServer(s => s.once('data', () => s.end('DIRECT')))
-  let blocked = false
+  let blocked = false, snapshot, observe
   vpnMock.on('connect',(req, sock) => {
     sock.on('error',()=>{})
     seen.push(req.url)
@@ -288,7 +321,10 @@ async function test() {
         if (b[0]!==5 || ![1,3].includes(b[3])) return sock.destroy()
         const address=b[3]===1 ? b.subarray(4,8).join('.') : b.subarray(5,5+b[4]).toString()
         seen.push(address+':'+b.readUInt16BE(b[3]===1 ? 8 : 5+b[4]))
-        sock.once('data',()=>sock.end('ISP'))
+        sock.once('data',async()=>{
+          if (!snapshot) snapshot=await observe().catch(()=>null)
+          sock.end('ISP')
+        })
         sock.write(Buffer.from([5,0,0,1,127,0,0,1,1,1]))
       })
     })
@@ -334,6 +370,7 @@ async function test() {
     core=spawn(path.join(root,'mihomo.exe'),['-d',sandbox,'-f','-'],{windowsHide:true,stdio:['pipe','ignore','ignore']})
     core.stdin.end(JSON.stringify(cfg))
     const request = (url, options={})=>fetch(base+url,{headers:{Authorization:'Bearer '+key},signal:AbortSignal.timeout(2000),...options})
+    observe=async()=>(await request('/connections')).json()
     for(let i=0;i<80;i++){
       assert.equal(core.exitCode,null)
       if(await request('/version').then(r=>r.ok).catch(()=>false))break
@@ -372,6 +409,10 @@ async function test() {
     for (const name of steamHosts) await probe(name,'DIRECT',steamPort)
     await probe('steamcommunity.com.example.org','VPN')
     for(const domain of ['chatgpt.com','api.openai.com','claude.ai','gemini.google.com','chatgpt.com.example.org'])await probe(domain,domain.endsWith('.org')?'VPN':'ISP')
+    const ledger=new (require('./stats.cjs').TrafficLedger)(cfg.proxies)
+    ledger.sample(snapshot)
+    const route=ledger.report().domains.find(d=>d.host==='chatgpt.com').routes[0]
+    assert.deepEqual([route.kind,route.vpn,route.exit],['二跳（推断）','mock-vpn','ISP'])
     for(const domain of ['downloads.chatgpt.com','desktop-release.openai.com','downloads.claude.ai','cdn.hf.co','cdn.ea.com','ftp.us.debian.org'])await probe(domain,'VPN')
     await choose('OpenAI / ChatGPT',vpn)
     await probe('chatgpt.com','VPN')

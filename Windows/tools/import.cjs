@@ -81,7 +81,11 @@ function importNodes(text,c,wms=false,externalHosts={}) {
     return true
   })
   check(nodes.length>0,'没有可用的节点，原配置已保留')
-  c.hosts=hosts
+  const local={...c.hosts}
+  for (const p of nodesOf(c)) {
+    if (p.name.includes('客户端') && !net.isIP(p.server) && net.isIPv4(local[p.server])) delete local[p.server]
+  }
+  c.hosts={...local,...hosts}
   const clientNodes=nodes.filter(p=>p.name.includes('客户端'))
   const preferred=(wms && clientNodes.find(p=>p.type==='anytls' && /美国\s*05(?!\d)/.test(p.name))) || clientNodes[0] || nodes[0]
   const names=[preferred,...nodes.filter(p=>p!==preferred)].map(p=>p.name)
@@ -162,15 +166,27 @@ function setExit(c,value) {
     p.password ||= saved.password || ''
   }
   const [vpn,pre,ai]=c['proxy-groups']
+  const existed=c.proxies.some(x=>x.name===p.name)
   c.proxies=c.proxies.filter(x=>x.name!==p.name)
   if(p.type!=='remove'){
     c.proxies.unshift({name:p.name,type:p.type,server:p.server,port:p.port,username:p.username,password:p.password,udp:false,'dialer-proxy':pre.name})
   }
   const out=c.proxies.filter(x=>x['dialer-proxy'] && !x.server.endsWith('.invalid')).map(x=>x.name)
   require('./routes.cjs').syncExit(c,p.name,out.includes(p.name))
-  const order=[...new Set([...ai.proxies.filter(n=>out.includes(n)),...out])]
-  ai.proxies=[...order,vpn.name]
-  for (const g of c['proxy-groups'].slice(4))if(g.proxies.includes(ai.name))g.proxies=[ai.name,vpn.name,...order]
+  for(const g of c['proxy-groups']) {
+    if(!Array.isArray(g.proxies)) continue
+    if(p.type==='remove') {
+      if(!g.proxies.includes(p.name)) continue
+      g.proxies=g.proxies.filter(n=>n!==p.name)
+      if(!g.proxies.length && g===ai) g.proxies.push(vpn.name)
+      check(g.proxies.length || g.use?.length,'请先给仅使用此出口的分组添加其他选项')
+    } else if(!existed && !g.proxies.includes(p.name)) {
+      if(g===ai) {
+        const standard=g.proxies.at(-1)===vpn.name && g.proxies.slice(0,-1).every(n=>out.includes(n))
+        g.proxies.splice(standard ? g.proxies.length-1 : g.proxies.length,0,p.name)
+      } else if(g.proxies.includes(ai.name)) g.proxies.push(p.name)
+    }
+  }
 }
 function save(c) {
   const next=yaml.stringify(c,{lineWidth:0,aliasDuplicateObjects:false})
@@ -271,7 +287,7 @@ function refreshPlan(current,text,wms,mapping) {
     const old=previous.get(p.name)
     if(!old) added++
     else if(!require('node:util').isDeepStrictEqual(old,p) ||
-      (config.hosts[p.server] && config.hosts[p.server]!==hosts[p.server])) updated++
+      !require('node:util').isDeepStrictEqual(config.hosts[p.server],hosts[p.server])) updated++
     previous.delete(p.name)
   }
   const removed=previous.size
@@ -280,8 +296,6 @@ function refreshPlan(current,text,wms,mapping) {
   if(!changed && groups.every((g,i)=>g.hidden===hidden[i] && !migrated(i))) return {info,id:priorId,note:'节点无变化'}
   if(changed) {
     // Keep unrelated hosts, ISP, routing rules, and comments outside managed lists.
-    for(const p of before) if(wms && p.name.includes('客户端') && !net.isIP(p.server)) delete hosts[p.server]
-    config.hosts={...hosts,...config.hosts}
     doc.set('hosts',doc.createNode(config.hosts))
     doc.set('proxies',doc.createNode(config.proxies))
   }
@@ -295,7 +309,8 @@ function refreshPlan(current,text,wms,mapping) {
   }
   const applied=doc.toJS({maxAliasCount:50})
   return {config:applied,content:doc.toString({lineWidth:0}),info,id:nodeId(applied),
-    note:changed ? '新增 '+added+' · 变更 '+updated+' · 移除 '+removed : '已修复节点分组显示'}
+    note:changed ? '新增 '+added+' · 变更 '+updated+' · 移除 '+removed :
+      migrated(2) ? '已清理旧版 AI 分组的默认直连选项' : '已修复节点分组显示'}
 }
 async function main(){
   const mode=process.argv[2]

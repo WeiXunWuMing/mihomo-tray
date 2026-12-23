@@ -1,6 +1,7 @@
 param(
     [string]$Workspace = (Join-Path $env:LOCALAPPDATA 'MihomoStandalonePublisher\Builds'),
     [string]$Notes,
+    [string]$Version,
     [switch]$Publish,
     [switch]$SignRulesOnly
 )
@@ -10,13 +11,18 @@ $base = Join-Path $Workspace 'Archive\Mihomo-Standalone-R9-Windows-x64.zip'
 if ((Get-FileHash -LiteralPath $base).Hash -ne 'F6E58DEAEA21E603A545BDD5B35FE25881C3E0FE8FFA30B761FA041AB5EF33E6') { throw 'Unexpected base archive' }
 $previous = '-'
 $releases = Join-Path $Workspace 'Releases'
-$prior = Get-ChildItem -LiteralPath $releases -Directory -Filter 'R*' | Where-Object Name -Match '^R\d+$' | Sort-Object {[int]$_.Name.Substring(1)} -Descending | Select-Object -First 1
-$version = 10
+$prior = Get-ChildItem -LiteralPath $releases -Directory -Filter 'v*' | Where-Object Name -Match '^v\d+\.\d+\.\d+$' | Sort-Object {[version]$_.Name.Substring(1)} -Descending | Select-Object -First 1
 if ($prior) {
-    $version = 1 + [int]$prior.Name.Substring(1)
+    $last=[version]$prior.Name.Substring(1)
+    if (!$Version) {$Version='{0}.{1}.{2}' -f $last.Major,$last.Minor,($last.Build+1)}
     $previous = Join-Path $prior.FullName 'manifest.json'
+} else {
+    $last=[version]'0.0.0'
+    if (!$Version) {$Version='0.1.0'}
+    $previous = Join-Path $releases 'R19\manifest.json'
 }
-$tag = "R$version"
+if ($Version -notmatch '^\d+\.\d+\.\d+$' -or [version]$Version -le $last) {throw 'Expected a higher major.minor.patch version'}
+$tag = "v$Version"
 $build = Join-Path $Workspace ('Build-' + [guid]::NewGuid().ToString('N'))
 $stage = Join-Path $build 'Windows'
 $out = Join-Path $build $tag
@@ -52,10 +58,9 @@ function Write-Distribution([string]$Name,[string[]]$Names) {
         }
     } finally { $zip.Dispose() }
 }
-$kit = "Mihomo-Standalone-$tag-Windows-x64"
+$kit = "Mihomo-Standalone-$Version-Windows-x64"
 $files = Get-ChildItem -LiteralPath $stage -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($stage.Length+1) }
 Write-Distribution "$kit.zip" $files
-if ($version -eq 10) { Write-Distribution "$kit-Upgrade.zip" ([IO.File]::ReadAllLines("$build\patch.txt")) }
 $hashes = Get-ChildItem -LiteralPath $out -File | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() + '  ' + $_.Name }
 [IO.File]::WriteAllLines("$out\SHA256SUMS.txt",[string[]]$hashes,[Text.Encoding]::ASCII)
 foreach ($test in 'check','stats-check','control-check','subscription-check','port-check','update-check') {
@@ -68,8 +73,8 @@ if ($LASTEXITCODE) { throw 'Windows integration test failed' }
 if (Test-Path -LiteralPath "$out\app.gz") {
     Push-Location -LiteralPath $stage
     try {
-        foreach ($rollback in '1','timeout','') {
-            $env:TEST_ROLLBACK=$rollback
+        foreach ($case in '1:','timeout:',':','timeout:other',':off') {
+            $env:TEST_ROLLBACK,$env:TEST_PROXY=$case.Split(':')
             & $node "$PSScriptRoot\handoff-check.cjs" $out
             if ($LASTEXITCODE) {throw 'Control restart test failed'}
         }
