@@ -1,3 +1,6 @@
+# 下载节点跟随「节点选择」时，Muse 接口与网页登录共用出口。
+DOMAIN,hatch-api.meta.ai
+
 #########################################
 # Sukka's Ruleset - Large Files Hosting IPs
 # Last Updated: 2026-12-17T15:29:00.429Z
