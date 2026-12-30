@@ -182,9 +182,11 @@ async function request(pathname, tokenValue, checkId) {
     assert.equal((await apply(preview.checkId)).status,200)
     const installed = fs.readFileSync(file,'utf8')
     const expected = yaml.parse(after)
-    expected.rules.splice(expected.rules.indexOf('RULE-SET,download,📥 下载节点'),0,...lines)
+    const direct = [...lines,'DOMAIN,us.download.nvidia.com,DIRECT','DOMAIN-SUFFIX,download.windowsupdate.com,DIRECT',
+      'DOMAIN-SUFFIX,prod.do.dsp.mp.microsoft.com,DIRECT']
+    expected.rules.splice(expected.rules.indexOf('RULE-SET,download,📥 下载节点'),0,...direct)
     const actual = yaml.parse(installed)
-    assert.equal(actual['x-kit-direct'].count,lines.length)
+    assert.equal(actual['x-kit-direct'].count,direct.length)
     const legacy = {...actual,'x-kit-steam':actual['x-kit-direct'].hash}
     delete legacy['x-kit-direct']
     delete actual['x-kit-direct']
@@ -202,9 +204,9 @@ async function request(pathname, tokenValue, checkId) {
     assert.equal(migrated.rules[0],lines[0])
     assert.equal(migrated.rules.filter(line=>line===lines[0]).length,1)
     assert.equal(migrated['x-kit-steam'],undefined)
-    assert.equal(migrated['x-kit-direct'].count,1)
+    assert.equal(migrated['x-kit-direct'].count,direct.length-1)
     for (const bad of ['MATCH,DIRECT','DOMAIN-SUFFIX,chatgpt.com,DIRECT','DOMAIN,steamstatic.com,ISP',
-      'DOMAIN-SUFFIX,akamaihd.net,DIRECT','DOMAIN,steamstatic.com.example.org,DIRECT']) {
+      'DOMAIN-SUFFIX,akamaihd.net,DIRECT','DOMAIN,steamstatic.com.example.org,DIRECT','DOMAIN-SUFFIX,nvidia.com,DIRECT']) {
       assert.throws(()=>mergeRoutes(after,{'direct.yaml':bytes+'  - '+bad+'\n'}),/direct.yaml/)
     }
     assert.throws(()=>mergeRoutes(installed.replace('steamdeck-images','edited'),remote),/手动修改/)

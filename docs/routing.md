@@ -3,7 +3,7 @@
 当前模板按以下顺序组织规则。
 
 1. 静态下载域名例外
-2. 直连规则（包括 Steam 商店、社区和下载）
+2. 直连规则（Steam、NVIDIA 美国下载主机和指定 Windows 更新域名）
 3. `RULE-SET,download`
 4. `RULE-SET,download-extra`
 5. `RULE-SET,game-download`
@@ -22,9 +22,13 @@ R19 起，检查时先验证发布者的 Ed25519 签名，再核对每份文件�
 
 维护时可用 `GEOSITE,steam,DIRECT`，以及 [routes.cjs](../Windows/tools/routes.cjs) 允许的域名和精确 CDN 主机。最多 128 条，发布 `rules: []` 可撤销同步的直连规则。分类数据来自本机 geosite.dat。旧的 steam.yaml 仅保留给 R14。
 
+从 0.1.1 起，控制中心在同步非空直连列表时追加 `us.download.nvidia.com` 精确匹配，以及 `download.windowsupdate.com` 和 `prod.do.dsp.mp.microsoft.com` 两条后缀匹配。其他 NVIDIA 下载主机仍走下载节点。为兼容旧版的 Steam 校验，这三条例外随控制中心发布，`direct.yaml` 仍只包含 Steam 规则。发布空列表会一并撤销这些例外。
+
 本机 `x-kit-direct` 记录同步的条数与摘要。旧版 `x-kit-steam` 在规则变化时自动迁移。手动添加的规则请放在同步区段之外。区段发生冲突时更新会停止，保留原配置。
 
 ## 下载与二跳
+
+[补充下载列表](../Windows/rules/non_ip-download.txt) 精确匹配 `muse.ai`、`hatch-api.meta.ai`、`hatch.metaaivm.com`、`meta.graph.meta.com` 和 `services.helium.imput.net`。下载节点默认跟随「节点选择」，单独指定下载节点时，这些主机也会随之切换。
 
 下载流量默认走 `📥 下载节点`。手动更新只接收公开仓库 `Windows/rules/` 下的三份下载列表和域名规则文件。域名文件 `isp.yaml`、`residential.yaml`、`ai.yaml` 分别指向 `ISP`、`住宅`、`🤖 AI 链路`。每条 `DOMAIN` 或 `DOMAIN-SUFFIX` 后必须紧跟同条件的 `REJECT`。例如 `isp.yaml` 可以写成
 

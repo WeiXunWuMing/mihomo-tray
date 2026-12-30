@@ -304,7 +304,7 @@ async function test() {
   assert.equal(fixture['proxy-groups'][2].proxies[0],'ISP')
   assert.ok(!fixture['proxy-groups'].some(g=>g.proxies.includes('住宅')))
   const seen = [], vpnMock = http.createServer()
-  const localSteam = net.createServer(s => s.once('data', () => s.end('DIRECT')))
+  const localDirect = net.createServer(s => s.once('data', () => s.end('DIRECT')))
   let blocked = false, snapshot, observe
   vpnMock.on('connect',(req, sock) => {
     sock.on('error',()=>{})
@@ -362,11 +362,16 @@ async function test() {
       'external-controller':host+':'+api, 'external-ui':c['external-ui'],secret:key,
       'geo-auto-update':false, profile:{'store-selected':false}, proxies:c.proxies,
       'proxy-groups':c['proxy-groups'],'rule-providers':c['rule-providers'],rules:c.rules.map(r=>r==='GEOIP,CN,DIRECT'?r+',no-resolve':r),hosts:{'chatgpt.com.example.org':'192.0.2.2'}}
-    const steamPort = await listen(localSteam)
-    const steamHosts = ['store.steampowered.com','steamcommunity.com','steampipe.akamaized.net','www.counter-strike.net']
-    for (const name of steamHosts) cfg.hosts[name] = host
-    // Prevent the ordinary loopback exception from masquerading as a Steam match.
-    cfg.rules.splice(cfg.rules.indexOf('RULE-SET,download,📥 下载节点'),0,'DST-PORT,'+steamPort+',REJECT')
+    const directPort = await listen(localDirect)
+    const directHosts = ['store.steampowered.com','steamcommunity.com','steampipe.akamaized.net','www.counter-strike.net',
+      'us.download.nvidia.com','download.windowsupdate.com','3.au.download.windowsupdate.com','kv801.prod.do.dsp.mp.microsoft.com']
+    for (const name of directHosts) cfg.hosts[name] = host
+    // Prevent the ordinary loopback exception from masquerading as a direct match.
+    cfg.rules.splice(cfg.rules.indexOf('RULE-SET,download,📥 下载节点'),0,'DST-PORT,'+directPort+',REJECT')
+    const downloads = ['uk.download.nvidia.com','sub.us.download.nvidia.com','hatch-api.meta.ai','hatch.metaaivm.com',
+      'muse.ai','meta.graph.meta.com','services.helium.imput.net']
+    // A fallback VPN connection must not pass as a download rule hit.
+    cfg.rules.splice(cfg.rules.indexOf('RULE-SET,download-extra,REJECT')+1,0,...downloads.map(name=>'DOMAIN,'+name+',REJECT'))
     core=spawn(path.join(root,'mihomo.exe'),['-d',sandbox,'-f','-'],{windowsHide:true,stdio:['pipe','ignore','ignore']})
     core.stdin.end(JSON.stringify(cfg))
     const request = (url, options={})=>fetch(base+url,{headers:{Authorization:'Bearer '+key},signal:AbortSignal.timeout(2000),...options})
@@ -398,7 +403,7 @@ async function test() {
       const target=(cfg.hosts[domain]||domain)+':'+dstPort
       if (expected!=='blocked' && !data.endsWith(expected))console.log('Unexpected mock response',domain,seen,data.length)
       if (expected==='DIRECT') {
-        assert.ok(data.endsWith('DIRECT') && !seen.length,domain+' did not reach the local Steam test server')
+        assert.ok(data.endsWith('DIRECT') && !seen.length,domain+' did not reach the local direct test server')
       } else if(expected==='blocked'){
         assert.ok(!/VPN|ISP/.test(data) && seen.length && seen.every(d=>d==='192.0.2.1:1080'))
       } else {
@@ -406,7 +411,8 @@ async function test() {
         assert.deepEqual(seen,expected==='ISP'?['192.0.2.1:1080',target]:[target])
       }
     }
-    for (const name of steamHosts) await probe(name,'DIRECT',steamPort)
+    for (const name of directHosts) await probe(name,'DIRECT',directPort)
+    for (const name of downloads) await probe(name,'VPN')
     await probe('steamcommunity.com.example.org','VPN')
     for(const domain of ['chatgpt.com','api.openai.com','claude.ai','gemini.google.com','chatgpt.com.example.org'])await probe(domain,domain.endsWith('.org')?'VPN':'ISP')
     const ledger=new (require('./stats.cjs').TrafficLedger)(cfg.proxies)
@@ -433,7 +439,7 @@ async function test() {
   } finally {
     if(core && core.exitCode===null && !core.signalCode){const done=once(core,'close');core.kill();await done}
     vpnMock.close()
-    localSteam.close()
+    localDirect.close()
     if(path.dirname(sandbox)===root && /^check-[a-zA-Z0-9_-]{6}$/.test(path.basename(sandbox)))fs.rmSync(sandbox,{recursive:true})
   }
 }

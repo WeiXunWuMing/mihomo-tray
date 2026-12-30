@@ -57,6 +57,13 @@ function mergeDirect(doc, c, bytes, changed) {
         new Set(next).size !== next.length) throw new Error()
   } catch { throw new Error('direct.yaml 格式无效或包含未经允许的直连规则') }
 
+  // Older clients reject non-Steam entries in direct.yaml. Keep these exceptions in the signed app.
+  if (next.length) next.push(
+    'DOMAIN,us.download.nvidia.com,DIRECT',
+    'DOMAIN-SUFFIX,download.windowsupdate.com,DIRECT',
+    'DOMAIN-SUFFIX,prod.do.dsp.mp.microsoft.com,DIRECT'
+  )
+
   const legacy = Object.hasOwn(c,'x-kit-steam')
   const managed = Object.hasOwn(c,'x-kit-direct')
   if (!legacy && !managed && !next.length) return
@@ -82,7 +89,8 @@ function mergeDirect(doc, c, bytes, changed) {
   if (legacy) doc.delete('x-kit-steam')
   if (next.length) doc.set('x-kit-direct', doc.createNode({count:next.length, hash:fingerprint(next)}))
   else doc.delete('x-kit-direct')
-  changed.push(next.length ? next.slice(0,3).map(line => line.split(',')[1]).join('、') +
+  const added = next.filter(line => !before.includes(line))
+  changed.push(next.length ? (added.length ? added : next).slice(0,3).map(line => line.split(',')[1]).join('、') +
     (next.length > 3 ? ' 等 ' + next.length + ' 条' : '') + ' → DIRECT' : '清空同步的直连规则')
 }
 
