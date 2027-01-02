@@ -24,6 +24,7 @@ const reportFile = path.join(root, 'reports', 'traffic-stats.json')
 const importScript = path.join(__dirname, 'import.cjs')
 const statsScript = path.join(__dirname, 'stats.cjs')
 const rulesDir = path.join(root, 'rules')
+const bypassFile = path.join(rulesDir, routes.bypassFile)
 const profileStateFile = path.join(privateDir, 'profile-state.json')
 const mihomo = path.join(root, 'mihomo.exe')
 const node = process.execPath
@@ -136,7 +137,7 @@ function replaceConfig(content) {
 
 async function writeConfig(content, expected, ruleChange = false) {
   if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > maxBody) throw new Error('配置内容超过 4 MiB')
-  await requireStopped()
+  if (!ruleChange) await requireStopped()
   const doc = yaml.parseDocument(content,{logLevel:'silent'})
   if (doc.errors.length || !yaml.isMap(doc.contents)) throw new Error('无法读取配置文件，请检查 YAML 格式')
   checkPort(Number(doc.get('mixed-port')))
@@ -171,27 +172,28 @@ function checkRefresh(ok,message) {
   if (!ok) throw Object.assign(new Error(message),{safe:true})
 }
 
+async function coreRequest(resource,options={}) {
+  const res = await fetch('http://127.0.0.1:19091/'+resource,{
+    ...options, headers:{Authorization:'Bearer '+readSecret(),'Content-Type':'application/json'},
+    signal:AbortSignal.timeout(12000),redirect:'error'
+  })
+  if (!res.ok) throw new Error('内核拒绝更新')
+  return res
+}
+const reload = payload => coreRequest('configs?force=false',{method:'PUT',body:JSON.stringify({payload})})
+
 async function applyNodes(current,plan,next,original) {
   const owned = engine
   const live = await controllerAlive()
   checkRefresh(!live || owned,'当前内核由外部启动，请先关闭后再更新')
   checkRefresh(!owned || live,'内核尚未就绪')
-  const call = async (resource,options={})=>{
-    const res = await fetch('http://127.0.0.1:19091/'+resource,{
-      ...options, headers:{Authorization:'Bearer '+readSecret(),'Content-Type':'application/json'},
-      signal:AbortSignal.timeout(12000),redirect:'error'
-    })
-    if (!res.ok) throw new Error('内核拒绝更新')
-    return res
-  }
-  const reload = payload => call('configs?force=false',{method:'PUT',body:JSON.stringify({payload})})
   const {content,config} = plan
   if (content) {
     checkRefresh(Buffer.byteLength(content)<=maxBody,'配置超过大小限制')
     const result = await run(mihomo,['-t','-d',root,'-f','-'],content,20000)
     checkRefresh(result.code===0,'新节点未通过内核校验')
     if (live) {
-      const {proxies} = await (await call('proxies')).json()
+      const {proxies} = await (await coreRequest('proxies')).json()
       for (const group of config['proxy-groups']) {
         const selected = proxies[group.name]?.now
         if (group.name==='🔒 WMSXWD 客户端' && proxies[group.name]?.hidden && selected==='🚀 节点选择') continue
@@ -376,9 +378,12 @@ async function checkRules() {
   try {
     await Promise.all(['manifest.json', ...routes.ruleFiles].map(async name => { remote[name] = await fetchRule(name, agent) }))
   } finally { agent.destroy() }
-  const version=updates.verifyRules(remote['manifest.json'],remote)
+  const {proxyBypass,...version}=updates.verifyRules(remote['manifest.json'],remote)
   const settings=loadSettings(), known=settings.ruleVersion
-  if (known && (version.rev<known.rev || (version.rev===known.rev && version.digest!==known.digest)))
+  // Old helpers may have checked this same revision before they understood the bypass list.
+  const conflict = known?.rev === version.rev && (known.digest !== version.digest ||
+    (known.bypassDigest && known.bypassDigest !== version.bypassDigest))
+  if (version.rev < known?.rev || conflict)
     throw new Error('规则清单版本过旧或同一版本内容冲突，已保留当前规则')
   const changes = []
   for (const name of routes.downloads) {
@@ -391,7 +396,12 @@ async function checkRules() {
     }
   }
   const plan = routes.mergeRoutes(current, remote)
-  if(!known || version.rev>known.rev) saveSettings({...settings,ruleVersion:version})
+  const old = fs.existsSync(bypassFile) ? fs.readFileSync(bypassFile) : null
+  if (proxyOverride(proxyBypass) !== proxyOverride(localBypass(old))) {
+    changes.push({ name:'系统代理绕过列表（' + proxyBypass.length + ' 项）', target:bypassFile,
+      old, bytes:Buffer.from(JSON.stringify({proxyBypass})) })
+  }
+  if(!known || version.rev>known.rev || version.bypassDigest!==known.bypassDigest) saveSettings({...settings,ruleVersion:version})
   const changed = [...changes.map(item => item.name), ...plan.changed]
   // Bind the update to this config without caching its credentials.
   const hash = crypto.createHash('sha256').update(current).digest('hex')
@@ -399,34 +409,65 @@ async function checkRules() {
   return { changed, skipped: plan.skipped, updateAvailable: changed.length > 0, checkId: pendingRules?.id }
 }
 
+function writeRule(target, bytes) {
+  const temp = `${target}.${process.pid}.tmp`
+  fs.writeFileSync(temp, bytes)
+  fs.renameSync(temp, target)
+}
+
 async function updateRules(checkId) {
-  await requireStopped()
   if (!pendingRules || pendingRules.id !== checkId) throw new Error('请重新检查规则更新')
   const { changes, remote, hash } = pendingRules
   pendingRules = null
+  const owner = engine
+  const live = await controllerAlive()
+  if (owner && !live) throw new Error('内核尚未就绪，请稍后重试')
   const current = fs.readFileSync(configFile, 'utf8')
   if (crypto.createHash('sha256').update(current).digest('hex') !== hash) throw new Error('本地配置已更改，请重新检查')
   const plan = routes.mergeRoutes(current, remote)
+  const bypass = changes.find(item => item.target === bypassFile)
+  const coreChanged = plan.changed.length || changes.some(item => item !== bypass)
+  if (live && coreChanged) await verifyListener(readNetwork().port,owner)
   for (const { target, old } of changes) {
     if (old ? !fs.existsSync(target) || !fs.readFileSync(target).equals(old) : fs.existsSync(target)) {
       throw new Error('本地规则已更改，请重新检查')
     }
   }
   fs.mkdirSync(rulesDir, { recursive: true })
+  let replaced = false, reloading = false
+  const written = []
   try {
-    for (const { target, bytes } of changes) {
-      const temp = `${target}.${process.pid}.tmp`
-      fs.writeFileSync(temp, bytes, { flag: 'w' }); fs.renameSync(temp, target)
+    for (const item of changes) {
+      if (item === bypass) continue
+      writeRule(item.target, item.bytes)
+      written.push(item)
     }
-    if (plan.changed.length) await writeConfig(plan.content, current, true)
-    else {
+    if (plan.changed.length) {
+      await writeConfig(plan.content, current, true)
+      replaced = true
+    } else if (coreChanged) {
       const result = await run(mihomo, ['-t', '-d', root, '-f', configFile], '', 20000)
       if (result.code !== 0) throw new Error('下载规则校验失败，已恢复原文件')
     }
+    if (owner !== engine || configText() !== plan.content) throw new Error('代理或配置已更改，请重新检查')
+    if (live && coreChanged) {
+      reloading = true
+      await reload(plan.content)
+    }
+    if (bypass) {
+      writeRule(bypassFile, bypass.bytes)
+      written.push(bypass)
+      if (live) refreshBypass(localBypass(bypass.bytes))
+    }
   } catch (error) {
-    for (const { target, old } of changes) {
-      if (old) fs.writeFileSync(target, old)
-      else { try { fs.unlinkSync(target) } catch {} }
+    for (const { target, old } of written.reverse()) {
+      if (old) writeRule(target, old)
+      else fs.unlinkSync(target)
+    }
+    if (replaced && configText() === plan.content) replaceConfig(current)
+    if (reloading && owner === engine) {
+      try { await reload(current) }
+      catch { throw new Error('已恢复原文件，内核状态待确认，请检查代理服务') }
     }
     throw error
   }
@@ -505,7 +546,43 @@ function refreshProxy(settings) {
   nextProxyNotification = Date.now()+30000
   if (!notifyProxyChange()) return
   delete settings.proxyNotifyPending
-  saveSettings(settings)
+  // The pending flag is already on disk. A failed cleanup just retries the notification.
+  try { saveSettings(settings) } catch { settings.proxyNotifyPending = true }
+}
+
+function localBypass(bytes = fs.existsSync(bypassFile) ? fs.readFileSync(bypassFile) : null) {
+  return bytes ? routes.proxyBypass(JSON.parse(bytes)) : []
+}
+
+function proxyOverride(list) {
+  return ['<local>', ...list].join(';')
+}
+
+function ownsProxy(settings, proxy) {
+  return Boolean(settings.systemProxyEnabled && proxy?.ProxyEnable===1 && proxy.ProxyServer===settings.appliedProxy)
+}
+
+function refreshBypass(list) {
+  const settings = loadSettings()
+  if (!settings.systemProxyEnabled) return
+  const current = readProxy()
+  if (!ownsProxy(settings,current) || current.ProxyOverride !== (settings.appliedProxyOverride ?? '<local>')) return
+  const next = proxyOverride(list)
+  if (next === current.ProxyOverride) return
+  try {
+    writeProxy(current, {ProxyOverride:next})
+    settings.appliedProxyOverride = next
+    settings.proxyNotifyPending = true
+    saveSettings(settings)
+  } catch (error) {
+    const after = readProxy()
+    if (ownsProxy(settings,after) && after.ProxyOverride === next) {
+      writeProxy(after, {ProxyOverride:current.ProxyOverride})
+      notifyProxyChange()
+    }
+    throw error
+  }
+  refreshProxy(settings)
 }
 
 function setSystemProxy(enabled, settings = loadSettings(), verifiedPort) {
@@ -518,10 +595,11 @@ function setSystemProxy(enabled, settings = loadSettings(), verifiedPort) {
     // Persist the original settings before writing, but only claim a verified takeover.
     settings.proxyBackup ||= current
     settings.appliedProxy = own
+    settings.appliedProxyOverride = proxyOverride(localBypass())
     settings.systemProxyEnabled = false
     saveSettings(settings)
     try {
-      if (writeProxy(current, {ProxyServer:own,ProxyOverride:'<local>',ProxyEnable:1})) settings.proxyNotifyPending = true
+      if (writeProxy(current, {ProxyServer:own,ProxyOverride:settings.appliedProxyOverride,ProxyEnable:1})) settings.proxyNotifyPending = true
     }
     catch (error) {
       setSystemProxy(false,settings)
@@ -537,7 +615,7 @@ function setSystemProxy(enabled, settings = loadSettings(), verifiedPort) {
         backup.ProxyServer && !sameListener(backup.ProxyServer,own)
       const target = {
         ProxyEnable: restore ? 1 : 0,
-        ProxyOverride: current.ProxyOverride==='<local>' ? backup.ProxyOverride ?? null : current.ProxyOverride,
+        ProxyOverride: current.ProxyOverride===(settings.appliedProxyOverride ?? '<local>') ? backup.ProxyOverride ?? null : current.ProxyOverride,
         ProxyServer: backup.ProxyServer ?? null
       }
       if (Object.keys(target).some(name=>current[name]!==target[name])) {
@@ -548,6 +626,7 @@ function setSystemProxy(enabled, settings = loadSettings(), verifiedPort) {
     }
     delete settings.proxyBackup
     delete settings.appliedProxy
+    delete settings.appliedProxyOverride
   }
   saveSettings(settings)
   if (settings.proxyNotifyPending) refreshProxy(settings)
@@ -756,7 +835,7 @@ async function state(checkProxy = false) {
     loadedAppSha,
     engineRunning,
     windowsProxyEnabled: proxy ? proxy.ProxyEnable===1 : null,
-    windowsProxyOwned: Boolean(settings.systemProxyEnabled && proxy?.ProxyEnable===1 && proxy.ProxyServer===settings.appliedProxy),
+    windowsProxyOwned: ownsProxy(settings,proxy),
     proxyRestorePending: !engineRunning && Boolean(settings.proxyBackup),
     proxyNotifyPending: Boolean(settings.proxyNotifyPending),
     engineOwned: Boolean(engine && !engine.killed),

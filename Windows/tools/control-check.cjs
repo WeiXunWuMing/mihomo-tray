@@ -32,7 +32,7 @@ const offline = `
     const bytes=fs.readFileSync(file)
     return name.endsWith('.txt') && fs.existsSync('private/changed') ? Buffer.concat([bytes, Buffer.from('# changed')]) : bytes
   }
-  let serial=1
+  let serial=4
   require('node:https').get = (url, options, reply) => {
     if(options.headers['Cache-Control']!=='no-cache') throw Error('missing revalidation')
     const name = require('node:path').basename(url.pathname)
@@ -41,9 +41,15 @@ const offline = `
       const payload=routes.manifest(Object.fromEntries(routes.ruleFiles.map(n=>[n,read(n)])))
       const signature=crypto.sign(null,Buffer.from(payload),privateKey).toString('base64')
       const mode=fs.existsSync('private/replay') && fs.readFileSync('private/replay','utf8')
-      const rev=mode==='older'?1:mode==='conflict'?serial:++serial
+      const rev=mode==='older'?1:['conflict','bypass-conflict','same'].includes(mode)?serial:++serial
       const sequenceSignature=crypto.sign(null,updates.ruleSequence(rev,payload),privateKey).toString('base64')
-      data=Buffer.from(JSON.stringify(mode==='unsigned'?{payload,signature}:{payload,signature,rev,sequenceSignature}))
+      const {proxyBypass}=JSON.parse(read(routes.bypassFile))
+      if (mode==='bypass-conflict') proxyBypass.push('conflict.example')
+      const bypassSignature=crypto.sign(null,updates.bypassSequence(rev,payload,proxyBypass),privateKey).toString('base64')
+      const signed={payload,signature,rev,sequenceSignature}
+      if (mode!=='strip' && rev>4) Object.assign(signed,{proxyBypass,bypassSignature})
+      if (mode==='tamper') proxyBypass.push('injected.example')
+      data=Buffer.from(JSON.stringify(mode==='unsigned'?{payload,signature}:signed))
     }
     if(fs.existsSync('private/tamper') && fs.readFileSync('private/tamper','utf8')===name)
       data=Buffer.concat([data||Buffer.alloc(0),Buffer.from('# modified')])
@@ -116,15 +122,30 @@ async function request(pathname, tokenValue, checkId) {
     fs.writeFileSync(ispFile, source)
     const same = await request('/api/rules/check', token)
     assert.deepEqual(same.body, {changed:[],skipped:['ISP'],updateAvailable:false})
-    fs.writeFileSync(path.join(privateDir, 'changed'), '')
     const replay=path.join(privateDir,'replay')
-    for(const mode of ['older','conflict','unsigned']){
+    const settingsFile=path.join(privateDir,'control-settings.json')
+    const settings=JSON.parse(fs.readFileSync(settingsFile))
+    delete settings.ruleVersion.bypassDigest
+    fs.writeFileSync(settingsFile,JSON.stringify(settings))
+    fs.writeFileSync(replay,'same')
+    assert.equal((await request('/api/rules/check',token)).status,200)
+    fs.writeFileSync(replay,'bypass-conflict')
+    assert.match((await request('/api/rules/check',token)).body.error,/版本/)
+    fs.writeFileSync(path.join(privateDir, 'changed'), '')
+    for(const mode of ['older','conflict','unsigned','strip','tamper']){
       fs.writeFileSync(replay,mode)
       const denied=await request('/api/rules/check',token)
       assert.equal(denied.status,400)
-      assert.match(denied.body.error,mode==='unsigned'?/签名/:/版本/)
+      assert.match(denied.body.error,['older','conflict'].includes(mode)?/版本/:/签名/)
     }
     fs.unlinkSync(replay)
+    const {proxyBypass,bypassFile}=require('./routes.cjs')
+    assert.deepEqual(proxyBypass({}),[])
+    for (const host of ['*','*.com','example.org;*','<local>','http://example.org','*.test.invalid\n']) {
+      assert.throws(()=>proxyBypass({proxyBypass:[host]}),/绕过列表/)
+    }
+    const bundled=path.join(root,'rules',bypassFile)
+    assert.equal(JSON.parse(fs.readFileSync(bundled)).proxyBypass.includes('injected.example'),false)
     const changed = await request('/api/rules/check', token)
     assert.equal(changed.body.changed.length, 3)
     assert.ok(changed.body.updateAvailable && changed.body.checkId)

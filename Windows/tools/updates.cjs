@@ -36,18 +36,28 @@ function verifySigned(bytes, key = publicKey) {
 function ruleSequence(rev, payload) {
   return Buffer.from('mihomo-rules-v2\n'+rev+'\n'+payload)
 }
+// Older clients compare the entire v1 payload byte-for-byte. Bind the extension to the same revision and files.
+function bypassSequence(rev, payload, proxyBypass) {
+  return Buffer.from('mihomo-rules-v3\n'+rev+'\n'+payload+'\n'+JSON.stringify(proxyBypass))
+}
 function verifyRules(bytes, remote, key = publicKey) {
-  let payload,rev
+  let payload,rev,data,bypassDigest
   try {
     payload = verifySigned(bytes, key)
-    const data=JSON.parse(bytes)
+    data=JSON.parse(bytes)
     rev=data.rev
     check(Number.isSafeInteger(rev) && rev>0 &&
       crypto.verify(null,ruleSequence(rev,payload),key,Buffer.from(data.sequenceSignature,'base64')))
+    // Revision 4 was the last legacy manifest. Never accept a stripped extension on newer ones.
+    if (rev > 4 || Object.hasOwn(data,'proxyBypass')) {
+      const sequence=bypassSequence(rev,payload,data.proxyBypass)
+      check(crypto.verify(null,sequence,key,Buffer.from(data.bypassSignature,'base64')))
+      bypassDigest=hash(sequence)
+    }
   }
   catch { throw new Error('规则清单签名验证失败，未应用更新') }
   if (remote) check(payload===require('./routes.cjs').manifest(remote),'规则与签名清单不一致，未应用更新，请稍后重试')
-  return {rev,digest:hash(payload)}
+  return {rev,digest:hash(payload),bypassDigest,proxyBypass:require('./routes.cjs').proxyBypass(data)}
 }
 function verify(bytes, key = publicKey) {
   const data = JSON.parse(verifySigned(bytes, key))
@@ -255,4 +265,4 @@ if (require.main === module) {
     work.then(() => atomic(marker,'10')).catch(() => { process.exitCode = 1 })
   }
 }
-module.exports = { appFiles, allowed, hash, verify, ruleSequence, verifyRules, changes, unpack, inspect, status, prepare, migrate, install }
+module.exports = { appFiles, allowed, hash, verify, ruleSequence, bypassSequence, verifyRules, changes, unpack, inspect, status, prepare, migrate, install }

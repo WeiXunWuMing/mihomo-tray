@@ -7,7 +7,7 @@ const { gzipSync } = require('node:zlib')
 const assert = require('node:assert/strict')
 const repo = path.resolve(__dirname,'..')
 const src = path.join(repo,'Windows')
-const { allowed, appFiles, hash, verify, ruleSequence, verifyRules, unpack } = require(path.join(src,'tools/updates.cjs'))
+const { allowed, appFiles, hash, verify, ruleSequence, bypassSequence, verifyRules, unpack } = require(path.join(src,'tools/updates.cjs'))
 const routes = require(path.join(src,'tools/routes.cjs'))
 const [stage, output, prev, notesFile] = process.argv.slice(2)
 function sign(payload,rev) {
@@ -16,9 +16,12 @@ function sign(payload,rev) {
   if (!rev) return JSON.stringify({payload,signature})
   // Keep the v1 signature for R19 clients.
   const sequenceSignature=crypto.sign(null,ruleSequence(rev,payload),key).toString('base64')
-  return JSON.stringify({payload,signature,rev,sequenceSignature})
+  const bypassSignature=crypto.sign(null,bypassSequence(rev,payload,proxyBypass),key).toString('base64')
+  return JSON.stringify({payload,signature,rev,sequenceSignature,proxyBypass,bypassSignature})
 }
 const ruleManifest=path.join(src,'rules/manifest.json')
+const bypassBytes=fs.readFileSync(path.join(src,'rules',routes.bypassFile))
+const proxyBypass=routes.proxyBypass(JSON.parse(bypassBytes))
 const rules={}
 for(const name of routes.ruleFiles) {
   const source=path.join(src,'rules',name)
@@ -37,7 +40,7 @@ if (stage==='--sign-rules') {
   fs.writeFileSync(ruleManifest,signed+'\n')
   return
 }
-verifyRules(fs.readFileSync(ruleManifest),rules)
+assert.deepEqual(verifyRules(fs.readFileSync(ruleManifest),rules).proxyBypass,proxyBypass)
 const last = prev === '-' ? null : verify(fs.readFileSync(prev))
 const release = (last?.release ?? 9)+1
 const tag=path.basename(output)
@@ -55,6 +58,7 @@ const assets = fs.readdirSync(file(dist),{recursive:true,withFileTypes:true})
 const groups = {app:appFiles, launcher:['MihomoLauncher.exe'], mihomo:['mihomo.exe'], zashboard:assets}
 const patch = [...appFiles, 'tools/update.pub', 'tools/versions.json','tools/core-receipt.json', ext, index]
 for(const name of routes.downloads) write('rules/'+name,rules[name])
+write('rules/'+routes.bypassFile,bypassBytes)
 for (const name of [...appFiles, 'tools/update.pub', 'MihomoLauncher.exe']) {
   const source = path.join(src,name)
   assert(fs.lstatSync(source).isFile(),name)

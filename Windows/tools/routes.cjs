@@ -5,6 +5,15 @@ const targets = { isp: 'ISP', residential: '住宅', ai: '🤖 AI 链路' }
 const files = ['direct.yaml', ...Object.keys(targets).map(key => key + '.yaml')]
 const downloads = ['domainset-download.txt', 'domainset-game-download.txt', 'non_ip-download.txt']
 const ruleFiles = [...downloads, ...files]
+const bypassFile = 'proxy-bypass.json'
+const domainPattern = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i
+function proxyBypass({proxyBypass = []}) {
+  if (!Array.isArray(proxyBypass) || proxyBypass.length > 128 ||
+      !proxyBypass.every(host => typeof host === 'string' && host.length <= 253 &&
+        domainPattern.test(host.replace(/^\*\./, ''))) || proxyBypass.join(';').length > 8000)
+    throw new Error('系统代理绕过列表无效，只允许域名或以 *. 开头的域名')
+  return proxyBypass
+}
 function manifest(remote) {
   const hashes = ruleFiles.map(name => [name, remote[name]===null ? null :
     require('node:crypto').createHash('sha256').update(remote[name]).digest('hex')])
@@ -28,7 +37,7 @@ function conditions(bytes, target) {
     const [kind, domain] = typeof line === 'string' ? line.split(',') : []
     const test = kind + ',' + domain
     if (!['DOMAIN', 'DOMAIN-SUFFIX'].includes(kind) || !domain || domain.length > 253 ||
-        !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(domain) ||
+        !domainPattern.test(domain) ||
         line !== test + ',' + target || data.rules[i+1] !== test + ',REJECT') {
       throw new Error('域名、出口或拒绝规则无效')
     }
@@ -156,4 +165,4 @@ function syncExit(c, name, enabled) {
   if (enabled && c.rules[index-1] !== route) c.rules.splice(index, 0, route)
 }
 
-module.exports = { files, downloads, ruleFiles, manifest, mergeRoutes, syncExit }
+module.exports = { files, downloads, ruleFiles, bypassFile, proxyBypass, manifest, mergeRoutes, syncExit }

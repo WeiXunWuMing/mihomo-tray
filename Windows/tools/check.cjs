@@ -30,6 +30,7 @@ async function testPanel() {
   const fetch = async url => {
     const endpoint = new URL(url).pathname
     calls.push(endpoint)
+    if (endpoint === '/api/rules/update') return {ok:true,json:async()=>({result:{files:1}})}
     if (endpoint === '/api/engine') return {ok:true,json:async()=>({state:{engineRunning:false,windowsProxyEnabled,saved}})}
     if (endpoint === '/api/proxy/retry') return {ok:true,json:async()=>({state:{saved,engineRunning:false,windowsProxyEnabled:false}})}
     return { ok:true, json:async () => endpoint === '/api/state' ? { saved, subscriptionUpdate, routeUpdates:true, engineRunning:true,...proxyState } :
@@ -72,6 +73,9 @@ async function testPanel() {
   await get('[data-rules-check]').onclick()
   assert.match(get('[data-rules-status]').textContent,/ippure.com → ISP/)
   assert.equal(get('[data-rules-update]').disabled,false)
+  await get('[data-rules-update]').onclick()
+  assert.deepEqual(calls.slice(2),['/api/rules/check','/api/rules/update'])
+  assert.equal(get('[data-rules-status]').textContent,'已更新 1 项规则')
   assert.equal(get('[data-install-software]').disabled,true)
   assert.equal(get('[data-install-core]').disabled,true)
   for (const [kind,next,label] of [['wms',Date.now()+3600000,'自动更新已开启 · WMSXWD'],['normal',null,'自动更新已暂停 · Clash / Mihomo']]) {

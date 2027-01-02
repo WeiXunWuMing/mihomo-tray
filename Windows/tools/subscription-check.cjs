@@ -13,7 +13,6 @@ const write = (file,value)=>fs.writeFileSync(file,JSON.stringify(value))
 function fixture() {
   const assert=require('node:assert/strict'), fs=require('node:fs'), cp=require('node:child_process')
   const https=require('node:https'), http=require('node:http'), {Readable}=require('node:stream')
-  const registry = {}
   const realSync=cp.spawnSync
   cp.spawnSync=(cmd,args)=>{
     assert(require('node:path').isAbsolute(cmd))
@@ -24,21 +23,30 @@ function fixture() {
       return r
     }
     cmd=require('node:path').basename(cmd)
-    if (cmd==='powershell.exe') {assert.match(args.at(-1),/InternetSetOption/);return {status:0}}
+    if (cmd==='powershell.exe') {assert.match(args.at(-1),/InternetSetOption/);record('notify');return {status:0}}
     assert.equal(cmd,'reg.exe')
+    const registry=JSON.parse(fs.readFileSync('private/registry'))
     const name=args[3]
     if(args[0]==='query') {
       const rows=Object.entries(registry).map(([k,v])=>'    '+k+'    '+(k==='ProxyEnable'?'REG_DWORD    0x'+v:'REG_SZ    '+v))
       return {status:0,stdout:[args[1].replace('HKCU','HKEY_CURRENT_USER'),...rows,''].join('\r\n')}
     }
+    if(mode()==='reg-fail' && name==='ProxyOverride') return {status:1}
+    const value=args[args.indexOf('/d')+1]
     if(args[0]==='delete') delete registry[name]
-    else registry[name]=args[args.indexOf('/d')+1]
+    else registry[name]=name==='ProxyEnable'?Number(value):value
+    fs.writeFileSync('private/registry',JSON.stringify(registry))
     return {status:0}
   }
   const interval=global.setInterval
   global.setInterval=(cb,t)=>interval(cb,t===30000 ? 200 : t)
   const mode=()=>fs.readFileSync('private/mode','utf8')
   const record=event=>fs.appendFileSync('private/events',event+'\n')
+  const spawn=cp.spawn
+  cp.spawn=(cmd,args,options)=>{
+    if (cmd.endsWith('mihomo.exe') && args[0]==='-d') record('start')
+    return spawn(cmd,args,options)
+  }
   const originalFetch=global.fetch
   global.fetch=async (url,options)=>{
     assert(url.startsWith('http://127.0.0.1:19091/'))
@@ -55,7 +63,30 @@ function fixture() {
     callback(stream)
     return stream
   }
-  https.get=(url,opts,callback)=>reply(callback,[{domain:'client.example.org',ip:'192.0.2.2'}])
+  const routes=require('./tools/routes.cjs'), updates=require('./tools/updates.cjs')
+  const crypto=require('node:crypto'), {publicKey,privateKey}=crypto.generateKeyPairSync('ed25519')
+  const verify=updates.verifyRules
+  updates.verifyRules=(bytes,remote)=>verify(bytes,remote,publicKey)
+  const sign=bytes=>crypto.sign(null,bytes,privateKey).toString('base64')
+  let rev=4
+  https.get=(url,opts,callback)=>{
+    if(url.hostname!=='raw.githubusercontent.com') return reply(callback,[{domain:'client.example.org',ip:'192.0.2.2'}])
+    const name=require('node:path').basename(url.pathname)
+    const files=Object.fromEntries(routes.downloads.map(n=>[n,fs.readFileSync('rules/'+n)]))
+    for(const key of routes.files) files[key]=Buffer.from('rules: []')
+    if(name==='manifest.json') {
+      const payload=routes.manifest(files), proxyBypass=JSON.parse(fs.readFileSync('private/bypass'))
+      rev++
+      const sequenceSignature=sign(updates.ruleSequence(rev,payload))
+      const bypassSignature=sign(updates.bypassSequence(rev,payload,proxyBypass))
+      if (mode()==='tampered') proxyBypass.push('tampered.example')
+      return reply(callback,{payload,signature:sign(Buffer.from(payload)),rev,sequenceSignature,proxyBypass,bypassSignature})
+    }
+    const stream=Readable.from([files[name]])
+    stream.statusCode=200
+    callback(stream)
+    return stream
+  }
   let session=0,sequence=0
   https.request=http.request=(url,opts,callback)=>{
     assert.equal(opts.agent,false)
@@ -122,6 +153,11 @@ async function test(){
   assert.equal(c.hosts['custom.example.org'],'192.0.2.88')
   setExit(c,{name:'ISP',type:'socks5',server:'192.0.2.9',port:12345})
   fs.mkdirSync('private')
+  const prior={ProxyEnable:0,ProxyServer:'127.0.0.1:32101',ProxyOverride:'saved.test;*.example.org'}
+  const registry=()=>JSON.parse(read('private/registry'))
+  write('private/registry',prior)
+  const bypassFile='rules/'+require('./routes.cjs').bypassFile
+  const bundled=read(bypassFile)
   fs.writeFileSync(configFile,'# local comment\n'+yaml.stringify(c).replace('secret: '+key,'secret: "'+key+'"'))
   const mode=name=>fs.writeFileSync('private/mode',name)
   const count=name=>read('private/events').split('\n').filter(v=>v===name).length
@@ -150,6 +186,7 @@ async function test(){
       assert.equal((await request('state')).windowsProxyOwned,false)
     } finally { socket.close() }
     await request('engine',{enabled:true})
+    assert.equal(registry().ProxyOverride,['<local>',...JSON.parse(bundled).proxyBypass].join(';'))
     assert.equal((await request('state')).windowsProxyOwned,true)
     assert.equal((await request('state')).subscriptionUpdate.enabled,false)
     const old=read(configFile)
@@ -217,13 +254,69 @@ async function test(){
     const stopped=await request('engine',{enabled:false})
     assert.equal(stopped.state.windowsProxyEnabled,false)
     assert.equal(stopped.state.engineRunning,false)
+    assert.deepEqual(registry(),prior)
     await request('import',{kind:'normal',mode:'file',data:JSON.stringify({proxies:cfg.proxies.slice(1)})})
     assert.equal((await request('state')).subscriptionUpdate.enabled,false)
+    // Start as a legacy installation and update rules without releasing the listener.
+    fs.unlinkSync(bypassFile)
+    await request('engine',{enabled:true})
+    const original=registry(), before=read(configFile)
+    assert.equal(original.ProxyOverride,'<local>')
+    const list=['*.steampowered.com','store.example.org']
+    write('private/bypass',list)
+    const check=()=>request('rules/check')
+    const apply=async(ok=true)=>request('rules/update',{checkId:(await check()).checkId},ok)
+    mode('reg-fail')
+    await apply(false)
+    assert.equal(read(configFile),before)
+    assert(!fs.existsSync(bypassFile))
+    assert.deepEqual(registry(),original)
+    mode('ok')
+    const notifications=count('notify'), starts=count('start')
+    await apply()
+    assert.equal(count('notify'),notifications+1)
+    assert.deepEqual(registry(),{...original,ProxyOverride:'<local>;*.steampowered.com;store.example.org'})
+    assert.deepEqual(JSON.parse(read(bypassFile)).proxyBypass,list)
+    assert.equal((await check()).updateAvailable,false)
+    const reloads=count('reload')
+    write('private/bypass',[])
+    mode('tampered')
+    assert.match((await request('rules/check',undefined,false)).error,/签名/)
+    assert.deepEqual(JSON.parse(read(bypassFile)).proxyBypass,list)
+    mode('ok')
+    await apply()
+    assert.deepEqual(registry(),original)
+    assert.equal(count('reload'),reloads)
+    assert.equal(count('notify'),notifications+2)
+    write('private/bypass',list)
+    await apply()
+    assert.equal((await request('state')).windowsProxyOwned,true)
+    assert.equal((await core('version')).status,200)
+    assert.equal(count('start'),starts)
+    await request('engine',{enabled:false})
+    assert.deepEqual(registry(),prior)
+    await request('engine',{enabled:true})
+    assert.equal(registry().ProxyOverride,'<local>;*.steampowered.com;store.example.org')
+    const external={...prior,ProxyEnable:1}
+    write('private/registry',external)
+    write('private/bypass',[])
+    await apply()
+    await request('engine',{enabled:false})
+    assert.deepEqual(registry(),external)
+    write('private/bypass',list)
+    await apply()
+    assert.deepEqual(registry(),external)
+    await request('engine',{enabled:true})
+    assert.equal(registry().ProxyOverride,'<local>;*.steampowered.com;store.example.org')
+    await request('engine',{enabled:false})
+    assert.deepEqual(registry(),external)
+    console.log('PASS: signed proxy bypass, live update, rollback, WinInet notification, restore and external proxy')
     console.log('PASS: DPAPI, one-use URL, session renewal, scheduled refresh, actual hot reload, selections, rollback, import reset')
   } finally {
     await request('engine',{enabled:false}).catch(()=>{})
     child.kill()
     await wait(300)
+    fs.writeFileSync(bypassFile,bundled)
     fs.rmSync('private',{recursive:true,force:true})
   }
 }

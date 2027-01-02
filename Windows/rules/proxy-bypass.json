@@ -1,0 +1,10 @@
+{
+  "proxyBypass": [
+    "*.steampowered.com",
+    "*.steamcommunity.com",
+    "*.steamcontent.com",
+    "*.steamstatic.com",
+    "*.steamgames.com",
+    "*.steam-chat.com"
+  ]
+}

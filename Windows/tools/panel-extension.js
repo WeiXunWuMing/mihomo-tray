@@ -218,14 +218,12 @@
     }
     update.onclick = async () => {
       if (!checkId || update.disabled || !state) return
-      if (state.engineRunning && !confirm('应用规则需要停止代理，完成后请重新开启。继续更新吗？')) return
       check.disabled = update.disabled = true
       status.textContent = '正在应用并校验规则…'
       try {
-        await stopBeforeEdit()
         message('')
         const { result } = await api('/api/rules/update', { method: 'POST', body: JSON.stringify({ checkId }) })
-        status.textContent = `已更新 ${result.files} 项规则，重新开启代理后生效`
+        status.textContent = `已更新 ${result.files} 项规则`
       } catch (error) {
         status.textContent = `更新失败 · ${error.message}`
       } finally { checkId = null; check.disabled = false }
@@ -410,7 +408,7 @@
         <textarea class="mi-input" rows="2" placeholder="或粘贴完整代理配置、JSON、YAML 或代理链接" aria-label="完整代理配置" data-egress-raw></textarea>
         <div class="mi-row"><button class="mi-button" data-egress-parse>自动识别并填入</button></div>
       </div>
-      <h3>规则与分组 ${info('检查直连、下载、ISP、住宅和 AI 规则。确认更新后合并到本机 config.yaml，保留个人配置。未配置的出口会跳过。')}</h3>
+      <h3>规则与分组 ${info('检查系统代理绕过列表和直连、下载、ISP、住宅、AI 规则。更新保留个人配置，跳过未配置的出口。')}</h3>
       <div class="mi-card">
         <div class="mi-rules"><button class="mi-button" data-rules-check>检查规则更新</button><button class="mi-button primary" data-rules-update disabled>立即更新规则</button><span role="status" class="mi-help" data-rules-status>尚未检查</span></div>
         <div class="mi-help">在“全部 → 节点选择”中可选所有订阅节点。选中“WMSXWD 客户端”后，可在“节点组”内切换专用节点。</div>
